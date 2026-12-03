@@ -2707,6 +2707,7 @@ fn parse_defcfg_wintercept_mouse_hwid_rejects_overlong() {
     parse_cfg(source).expect("short hwid should parse");
 }
 
+#[cfg(not(feature = "vimputer_control"))]
 #[test]
 fn defchordsv2_include_without_file_name_is_an_error() {
     let source = "
@@ -2725,6 +2726,7 @@ fn defchordsv2_include_without_file_name_is_an_error() {
     );
 }
 
+#[cfg(not(feature = "vimputer_control"))]
 #[test]
 fn defchordsv2_include_with_list_file_name_is_an_error() {
     let source = "
@@ -2743,6 +2745,7 @@ fn defchordsv2_include_with_list_file_name_is_an_error() {
     );
 }
 
+#[cfg(not(feature = "vimputer_control"))]
 #[test]
 fn defchordsv2_include_of_missing_file_is_an_error() {
     let source = "

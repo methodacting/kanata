@@ -145,6 +145,7 @@ pub(crate) fn parse_mousewheel_speed(
     custom(CustomAction::MouseWheelSpeed { speed }, &s.a)
 }
 
+#[cfg(not(feature = "vimputer_control"))]
 pub(crate) fn parse_set_mouse(
     ac_params: &[SExpr],
     s: &ParserState,

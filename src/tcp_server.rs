@@ -1,43 +1,41 @@
 use crate::Kanata;
 use crate::oskbd::*;
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 use kanata_tcp_protocol::*;
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender as Sender;
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
-#[cfg(feature = "tcp_server")]
-use kanata_parser::cfg::SimpleSExpr;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 use std::io::Write;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 use std::net::{TcpListener, TcpStream};
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const LAYER_CHANGE_SUBSCRIPTION: u8 = 1 << 0;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const HOLD_ACTIVATED_SUBSCRIPTION: u8 = 1 << 1;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const TAP_ACTIVATED_SUBSCRIPTION: u8 = 1 << 2;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const MESSAGE_PUSH_SUBSCRIPTION: u8 = 1 << 3;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const CONFIG_FILE_RELOAD_SUBSCRIPTION: u8 = 1 << 4;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 const DEFAULT_SUBSCRIPTIONS: u8 =
     LAYER_CHANGE_SUBSCRIPTION | MESSAGE_PUSH_SUBSCRIPTION | CONFIG_FILE_RELOAD_SUBSCRIPTION;
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 pub struct Connection {
     pub stream: TcpStream,
     subscriptions: u8,
 }
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 impl Connection {
     fn new(stream: TcpStream) -> Self {
         Self {
@@ -80,16 +78,16 @@ impl Connection {
     }
 }
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 pub type Connections = Arc<Mutex<HashMap<String, Connection>>>;
 
-#[cfg(not(feature = "tcp_server"))]
+#[cfg(not(all(feature = "tcp_server", not(feature = "vimputer_control"))))]
 pub type Connections = ();
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 use kanata_parser::custom_action::FakeKeyAction;
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 fn send_response(
     stream: &mut TcpStream,
     response: ServerResponse,
@@ -104,7 +102,7 @@ fn send_response(
     true
 }
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 fn to_action(val: FakeKeyActionMessage) -> FakeKeyAction {
     match val {
         FakeKeyActionMessage::Press => FakeKeyAction::Press,
@@ -116,7 +114,7 @@ fn to_action(val: FakeKeyActionMessage) -> FakeKeyAction {
 
 /// Handles reload commands with optional wait/timeout for completion confirmation.
 /// Returns false if the connection should be closed, true otherwise.
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 #[allow(clippy::too_many_arguments)]
 fn handle_reload_with_wait(
     reload_cmd: ClientMessage,
@@ -176,20 +174,20 @@ fn handle_reload_with_wait(
     true
 }
 
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 pub struct TcpServer {
     pub address: SocketAddr,
     pub connections: Connections,
     pub wakeup_channel: Sender<KeyEvent>,
 }
 
-#[cfg(not(feature = "tcp_server"))]
+#[cfg(not(all(feature = "tcp_server", not(feature = "vimputer_control"))))]
 pub struct TcpServer {
     pub connections: Connections,
 }
 
 impl TcpServer {
-    #[cfg(feature = "tcp_server")]
+    #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     pub fn new(address: SocketAddr, wakeup_channel: Sender<KeyEvent>) -> Self {
         Self {
             address,
@@ -198,12 +196,12 @@ impl TcpServer {
         }
     }
 
-    #[cfg(not(feature = "tcp_server"))]
+    #[cfg(not(all(feature = "tcp_server", not(feature = "vimputer_control"))))]
     pub fn new(_address: SocketAddr, _wakeup_channel: Sender<KeyEvent>) -> Self {
         Self { connections: () }
     }
 
-    #[cfg(feature = "tcp_server")]
+    #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     pub fn start(&mut self, kanata: Arc<Mutex<Kanata>>) {
         use kanata_parser::cfg::FAKE_KEY_ROW;
 
@@ -582,11 +580,14 @@ impl TcpServer {
         });
     }
 
-    #[cfg(not(feature = "tcp_server"))]
+    #[cfg(not(all(feature = "tcp_server", not(feature = "vimputer_control"))))]
     pub fn start(&mut self, _kanata: Arc<Mutex<Kanata>>) {}
 }
 
-#[cfg(feature = "tcp_server")]
+#[cfg(any(feature = "tcp_server", all(unix, feature = "vimputer_control")))]
+use kanata_parser::cfg::SimpleSExpr;
+
+#[cfg(any(feature = "tcp_server", all(unix, feature = "vimputer_control")))]
 pub fn simple_sexpr_to_json_array(exprs: &[SimpleSExpr]) -> serde_json::Value {
     let mut result = Vec::new();
 

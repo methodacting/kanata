@@ -30,6 +30,7 @@ simplelog = "0.12.0"
 
 [features]
 cmd = []
+vimputer_control = []
 interception_driver = []
 gui = []
 lsp = []

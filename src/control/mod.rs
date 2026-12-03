@@ -1,0 +1,354 @@
+//! Vimputer's restricted local protocol. See docs/vimputer-control.md.
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub mod service;
+mod stage;
+
+pub use stage::Stage;
+
+use crate::oskbd::{KeyEvent, KeyValue};
+use crate::{Kanata, OsCode};
+use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::Duration;
+
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_PENDING_MESSAGES: usize = 256;
+#[derive(Deserialize)]
+struct Envelope {
+    id: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Install {
+        id: u64,
+        path: PathBuf,
+        build_id: String,
+    },
+    Park {
+        id: u64,
+    },
+    Resume {
+        id: u64,
+        path: PathBuf,
+        build_id: String,
+    },
+    Status {
+        id: u64,
+    },
+}
+
+impl Request {
+    fn id(&self) -> u64 {
+        match *self {
+            Self::Install { id, .. }
+            | Self::Status { id }
+            | Self::Park { id }
+            | Self::Resume { id, .. } => id,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn replace_id(&mut self, new_id: u64) -> u64 {
+        let id = match self {
+            Self::Install { id, .. }
+            | Self::Status { id }
+            | Self::Park { id }
+            | Self::Resume { id, .. } => id,
+        };
+        std::mem::replace(id, new_id)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum Status {
+    Running {
+        pid: u32,
+        build_id: String,
+        active_layer: String,
+    },
+    #[cfg(target_os = "macos")]
+    Parked,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EngineExit {
+    Code(i32),
+    Signal(i32),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ServerFrame {
+    Ok { id: u64, status: Status },
+    Error { id: Option<u64>, error: String },
+    MessagePush { message: Value },
+    LayerChange { active_layer: String },
+    EngineExited { status: EngineExit },
+}
+
+fn invalid_request(line: &[u8]) -> ServerFrame {
+    ServerFrame::Error {
+        id: serde_json::from_slice::<Envelope>(line)
+            .ok()
+            .map(|frame| frame.id),
+        error: "invalid or unsupported request".into(),
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: u64) -> std::io::Result<bool> {
+    line.clear();
+    let count = reader.take(limit).read_until(b'\n', line)?;
+    if count != 0 && !line.ends_with(b"\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete control frame",
+        ));
+    }
+    Ok(count != 0)
+}
+
+fn write_frame(writer: &mut UnixStream, frame: &impl Serialize) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(frame)?;
+    line.push(b'\n');
+    writer.write_all(&line)
+}
+
+struct Client {
+    messages: SyncSender<ServerFrame>,
+    socket: UnixStream,
+}
+
+impl Client {
+    fn send(&self, message: ServerFrame) {
+        if self.messages.try_send(message).is_err() {
+            // Never block the input loop on a slow client or silently skip events.
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+pub(crate) struct Control {
+    pub(crate) stage: Stage,
+    pub(crate) build_id: String,
+    client: Option<Client>,
+}
+
+impl Control {
+    pub(crate) fn new(stage: Stage, build_id: String) -> Self {
+        Self {
+            stage,
+            build_id,
+            client: None,
+        }
+    }
+
+    pub(crate) fn status(&self, active_layer: String) -> Status {
+        Status::Running {
+            pid: std::process::id(),
+            build_id: self.build_id.clone(),
+            active_layer,
+        }
+    }
+
+    pub(crate) fn emit(&self, message: ServerFrame) {
+        if let Some(client) = &self.client {
+            client.send(message);
+        }
+    }
+}
+
+/// Takes ownership of an explicitly inherited, connected AF_UNIX socket.
+///
+/// # Safety
+/// The caller must own the descriptor and must not close or reuse it.
+pub unsafe fn inherited_socket(fd: RawFd) -> Result<UnixStream> {
+    ensure!(fd >= 3, "control fd must be at least 3");
+    // Unnamed sockets have a padded sockaddr on Darwin and just a family
+    // on Linux. A Linux abstract socket has a name after the leading NUL.
+    for name in [libc::getpeername, libc::getsockname] {
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+        let result = unsafe { name(fd, (&raw mut address).cast(), &mut length) };
+        ensure!(
+            result == 0 && i32::from(address.sun_family) == libc::AF_UNIX,
+            "control fd must be a connected Unix socket"
+        );
+        #[cfg(target_vendor = "apple")]
+        let unnamed = address.sun_path[0] == 0;
+        #[cfg(not(target_vendor = "apple"))]
+        let unnamed = length as usize == std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        ensure!(unnamed, "control fd must be a socketpair endpoint");
+    }
+    let mut kind: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&kind) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut kind as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    };
+    ensure!(
+        result == 0 && kind == libc::SOCK_STREAM,
+        "control fd must be a stream socket"
+    );
+    close_on_exec(fd)?;
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
+}
+
+fn close_on_exec(fd: RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    ensure!(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
+        "set close-on-exec on inherited descriptor"
+    );
+    Ok(())
+}
+
+/// Start a session on a delegated socketpair endpoint.
+pub fn serve_inherited(
+    socket: UnixStream,
+    kanata: Arc<Mutex<Kanata>>,
+    wakeup: SyncSender<KeyEvent>,
+) -> Result<()> {
+    start_session(socket, kanata, wakeup)
+}
+
+/// Release synthesized outputs on SIGTERM without interrupting DriverKit's input pipe.
+#[cfg(target_os = "macos")]
+pub fn install_engine_shutdown(engine: Arc<Mutex<Kanata>>) -> Result<()> {
+    use signal_hook::{consts::SIGTERM, iterator::Signals};
+
+    let mut signals = Signals::new([SIGTERM])?;
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            // Hold the engine lock until exit so no input can reassert a held key.
+            let engine = engine.lock();
+            #[cfg(not(any(feature = "simulated_output", feature = "passthru_ahk")))]
+            {
+                let mut engine = engine;
+                engine.kbd_out.release_shutdown_output();
+                // DriverKit enqueues reports on its dispatcher. Give it time to send
+                // the releases before the process closes its connection.
+                std::thread::sleep(Duration::from_millis(100));
+                // Skip the stock C++ teardown race, as with the emergency chord.
+                unsafe { libc::_exit(0) }
+            }
+            #[cfg(any(feature = "simulated_output", feature = "passthru_ahk"))]
+            {
+                let _engine = engine;
+                unsafe { libc::_exit(0) }
+            }
+        }
+    });
+    Ok(())
+}
+
+fn start_session(
+    mut socket: UnixStream,
+    kanata: Arc<Mutex<Kanata>>,
+    wakeup: SyncSender<KeyEvent>,
+) -> Result<()> {
+    let (messages, outgoing) = sync_channel(MAX_PENDING_MESSAGES);
+    let mut reader = BufReader::new(socket.try_clone()?);
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let client = Client {
+        messages: messages.clone(),
+        socket: socket.try_clone()?,
+    };
+
+    {
+        let mut engine = kanata.lock();
+        let control = engine
+            .control
+            .as_mut()
+            .context("control runtime is disabled")?;
+        ensure!(
+            control.client.is_none(),
+            "control client is already connected"
+        );
+        control.client = Some(client);
+    }
+    std::thread::spawn(move || {
+        for message in outgoing {
+            if write_frame(&mut socket, &message).is_err() {
+                break;
+            }
+        }
+        let _ = socket.shutdown(Shutdown::Both);
+    });
+    std::thread::spawn(move || {
+        let mut line = Vec::new();
+        while let Ok(true) = read_frame(&mut reader, &mut line, MAX_REQUEST_BYTES as u64) {
+            let response = match serde_json::from_slice::<Request>(&line) {
+                Ok(request) => dispatch(&kanata, &wakeup, request),
+                Err(_) => invalid_request(&line),
+            };
+            if messages.try_send(response).is_err() {
+                break;
+            }
+        }
+        let _ = reader.get_ref().shutdown(Shutdown::Both);
+        kanata
+            .lock()
+            .control
+            .as_mut()
+            .expect("control runtime")
+            .client = None;
+    });
+    Ok(())
+}
+
+fn dispatch(
+    kanata: &Mutex<Kanata>,
+    wakeup: &SyncSender<KeyEvent>,
+    request: Request,
+) -> ServerFrame {
+    let mutating = !matches!(request, Request::Status { .. });
+    let (id, result) = match request {
+        Request::Install { id, path, build_id } => {
+            let result = kanata.lock().install_control_build(&path, build_id);
+            (id, result)
+        }
+        Request::Park { .. } | Request::Resume { .. } => {
+            return ServerFrame::Error {
+                id: Some(request.id()),
+                error: "verb is only available on the service".into(),
+            };
+        }
+        Request::Status { id } => (id, Ok(())),
+    };
+    if let Err(error) = result {
+        return ServerFrame::Error {
+            id: Some(id),
+            error: format!("{error:#}"),
+        };
+    }
+
+    if mutating {
+        // Wake a processing loop that is blocked waiting for input.
+        let _ = wakeup.try_send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp));
+    }
+    let engine = kanata.lock();
+    ServerFrame::Ok {
+        id,
+        status: engine.control_status(),
+    }
+}

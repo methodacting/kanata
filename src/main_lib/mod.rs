@@ -1,6 +1,10 @@
 pub(crate) mod args;
 
-#[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+#[cfg(all(
+    feature = "tcp_server",
+    not(feature = "vimputer_control"),
+    not(feature = "gui")
+))]
 pub(crate) mod msg;
 
 #[cfg(all(target_os = "windows", feature = "gui"))]

@@ -6,7 +6,7 @@ mod main_lib;
 use anyhow::{Result, bail};
 #[cfg(not(feature = "gui"))]
 use clap::Parser;
-#[cfg(not(feature = "gui"))]
+#[cfg(all(not(feature = "gui"), not(all(unix, feature = "vimputer_control"))))]
 use kanata_parser::cfg;
 #[cfg(not(feature = "gui"))]
 use kanata_state_machine::*;
@@ -19,28 +19,7 @@ use simplelog::{format_description, *};
 mod cli {
     use super::*;
 
-    /// Parse CLI arguments and initialize logging.
-    fn cli_init() -> Result<(ValidatedArgs, Option<String>)> {
-        let args = Args::parse();
-
-        #[cfg(all(target_os = "macos", not(feature = "gui")))]
-        if args.list {
-            main_lib::list_devices_macos();
-            std::process::exit(0);
-        }
-
-        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "gui")))]
-        if args.list {
-            main_lib::list_devices_linux();
-            std::process::exit(0);
-        }
-
-        #[cfg(all(target_os = "windows", feature = "interception_driver"))]
-        if args.list {
-            main_lib::list_devices_windows();
-            std::process::exit(0);
-        }
-
+    fn init_logging(args: &Args) {
         let log_lvl = match (args.debug, args.trace, args.quiet) {
             (_, true, false) => LevelFilter::Trace,
             (true, false, false) => LevelFilter::Debug,
@@ -63,6 +42,29 @@ mod cli {
             ColorChoice::Auto,
         )])
         .expect("logger can init");
+    }
+
+    /// Parse CLI arguments and initialize logging.
+    fn cli_init(args: &Args) -> Result<(ValidatedArgs, Option<String>)> {
+        #[cfg(all(target_os = "macos", not(feature = "gui")))]
+        if args.list {
+            main_lib::list_devices_macos();
+            std::process::exit(0);
+        }
+
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "gui")))]
+        if args.list {
+            main_lib::list_devices_linux();
+            std::process::exit(0);
+        }
+
+        #[cfg(all(target_os = "windows", feature = "interception_driver"))]
+        if args.list {
+            main_lib::list_devices_windows();
+            std::process::exit(0);
+        }
+
+        init_logging(args);
 
         log::info!("kanata v{} starting", env!("CARGO_PKG_VERSION"));
         #[cfg(all(not(feature = "interception_driver"), target_os = "windows"))]
@@ -90,6 +92,11 @@ mod cli {
             std::process::exit(1);
         }
 
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        if args.cfg_stdin {
+            bail!("vimputer_control requires an initial staged --cfg");
+        }
+
         let config_string = if args.cfg_stdin {
             use std::io::Read;
             let mut buf = String::new();
@@ -100,11 +107,17 @@ mod cli {
         };
 
         let cfg_paths = if config_string.is_none() {
-            args.cfg.unwrap_or_else(default_cfg)
+            args.cfg.clone().unwrap_or_else(default_cfg)
         } else {
             vec![]
         };
 
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        if args.cfg.as_ref().is_none_or(|paths| paths.len() != 1) {
+            bail!("vimputer_control requires exactly one initial --cfg");
+        }
+
+        #[cfg(not(all(unix, feature = "vimputer_control")))]
         if config_string.is_none() {
             if let Some(config_file) = cfg_paths.first() {
                 if !config_file.exists() {
@@ -120,6 +133,17 @@ mod cli {
 
         if args.check {
             log::info!("validating config only and exiting");
+            #[cfg(all(unix, feature = "vimputer_control"))]
+            let status = {
+                let stage = open_stage(args)?;
+                if let Err(error) = stage.load(&cfg_paths[0]) {
+                    log::error!("{error:#}");
+                    1
+                } else {
+                    0
+                }
+            };
+            #[cfg(not(all(unix, feature = "vimputer_control")))]
             let status = if let Some(ref cfg_str) = config_string {
                 use rustc_hash::FxHashMap;
                 match cfg::new_from_str(cfg_str, FxHashMap::default()) {
@@ -165,19 +189,68 @@ mod cli {
             ValidatedArgs {
                 paths: cfg_paths,
                 #[cfg(feature = "tcp_server")]
-                tcp_server_address: args.tcp_server_address,
+                tcp_server_address: {
+                    #[cfg(not(feature = "vimputer_control"))]
+                    {
+                        args.tcp_server_address.clone()
+                    }
+                    #[cfg(feature = "vimputer_control")]
+                    {
+                        None
+                    }
+                },
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                symlink_path: args.symlink_path,
+                symlink_path: args.symlink_path.clone(),
                 nodelay: args.nodelay,
             },
             config_string,
         ))
     }
 
-    pub(crate) fn main_impl() -> Result<()> {
-        let (args, config_string) = cli_init()?;
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    fn open_stage(args: &Args) -> Result<control::Stage> {
+        let path = args
+            .staged_dir
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing --staged-dir"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(fd) = args.staged_dir_fd {
+            anyhow::ensure!(
+                Some(fd) != args.control_fd,
+                "stage and control descriptors must differ"
+            );
+            return unsafe { control::Stage::from_inherited(path.to_path_buf(), fd) };
+        }
+        control::Stage::open(path)
+    }
 
-        let kanata_arc = if let Some(cfg_str) = config_string {
+    pub(crate) fn main_impl(cli: &Args) -> Result<()> {
+        #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+        if let (Some(path), Some(requirement)) = (&cli.control_socket, &cli.client_requirement) {
+            init_logging(cli);
+            return control::service::run(path, requirement, open_stage(cli)?);
+        }
+
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        let inherited = if cli.check {
+            None
+        } else {
+            // Take ownership before engine initialization opens any files.
+            cli.control_fd
+                .map(|fd| unsafe { control::inherited_socket(fd) })
+                .transpose()?
+        };
+        let (args, _config_string) = cli_init(cli)?;
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        let inherited = inherited.ok_or_else(|| anyhow::anyhow!("specify --control-fd"))?;
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        let kanata_arc = std::sync::Arc::new(parking_lot::Mutex::new(Kanata::new_controlled(
+            &args,
+            open_stage(cli)?,
+        )?));
+
+        #[cfg(not(all(unix, feature = "vimputer_control")))]
+        let kanata_arc = if let Some(cfg_str) = _config_string {
             use rustc_hash::FxHashMap;
             let kanata = Kanata::new_from_str(&cfg_str, FxHashMap::default())?;
             std::sync::Arc::new(parking_lot::Mutex::new(kanata))
@@ -199,6 +272,11 @@ mod cli {
         // keyboard events while also maintaining `tick()` calls to keyberon.
 
         let (tx, rx) = std::sync::mpsc::sync_channel(100);
+
+        #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+        control::install_engine_shutdown(kanata_arc.clone())?;
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        control::serve_inherited(inherited, kanata_arc.clone(), tx.clone())?;
 
         let (server, ntx, nrx) = if let Some(address) = {
             #[cfg(feature = "tcp_server")]
@@ -247,12 +325,14 @@ mod cli {
 #[cfg(not(feature = "gui"))]
 pub fn main() -> Result<()> {
     let args = Args::parse();
-    #[cfg(feature = "tcp_server")]
+    #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     if let Some(main_lib::args::Command::Msg(msg_args)) = args.command {
         return main_lib::msg::run(msg_args);
     }
     let no_wait = args.no_wait;
-    let ret = cli::main_impl();
+    #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+    let no_wait = no_wait || args.control_socket.is_some();
+    let ret = cli::main_impl(&args);
     if let Err(ref e) = ret {
         log::error!("{e}\n");
     }

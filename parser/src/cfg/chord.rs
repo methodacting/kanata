@@ -36,6 +36,12 @@ pub(crate) fn parse_defchordv2(
                 span: _,
             }) if matches!(exprs.first(), Some(SExpr::Atom(a)) if a.t == "include") => {
                 let parsed = (|| -> Result<Vec<Result<_>>> {
+                    if cfg!(feature = "vimputer_control") {
+                        bail_expr!(
+                            &chunk[0],
+                            "Chord-file includes are disabled by vimputer_control"
+                        );
+                    }
                     let file_expr = exprs.get(1).ok_or_else(|| {
                         anyhow_expr!(
                             &chunk[0],

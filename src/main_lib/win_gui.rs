@@ -140,7 +140,16 @@ fn cli_init() -> Result<ValidatedArgs> {
     Ok(ValidatedArgs {
         paths: cfg_paths,
         #[cfg(feature = "tcp_server")]
-        tcp_server_address: args.tcp_server_address,
+        tcp_server_address: {
+            #[cfg(not(feature = "vimputer_control"))]
+            {
+                args.tcp_server_address
+            }
+            #[cfg(feature = "vimputer_control")]
+            {
+                None
+            }
+        },
         nodelay: args.nodelay,
     })
 }

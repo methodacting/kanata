@@ -81,7 +81,9 @@ pub use fake_key::{FAKE_KEY_ROW, NORMAL_KEY_ROW};
 use fork::*;
 mod is_a_button;
 use is_a_button::*;
+#[cfg(not(feature = "vimputer_control"))]
 mod live_reload;
+#[cfg(not(feature = "vimputer_control"))]
 use live_reload::*;
 mod key_outputs;
 pub use key_outputs::*;
@@ -329,6 +331,25 @@ pub struct Cfg {
 /// Parse a new configuration from a file.
 pub fn new_from_file(p: &Path) -> MResult<Cfg> {
     parse_cfg(p)
+}
+
+/// Parse with a caller-owned file provider for include directives.
+#[cfg(feature = "vimputer_control")]
+pub fn new_from_provider(
+    text: &str,
+    path: &Path,
+    provider: &mut FileContentProvider,
+) -> MResult<Cfg> {
+    let mut s = ParserState::default();
+    let icfg = parse_cfg_raw_string(
+        text,
+        &mut s,
+        path,
+        provider,
+        DEF_LOCAL_KEYS,
+        Ok(std::env::vars().collect()),
+    )?;
+    Ok(populate_cfg_with_icfg(icfg, s))
 }
 
 pub fn new_from_str(cfg_text: &str, file_content: HashMap<String, String>) -> MResult<Cfg> {
@@ -1468,8 +1489,15 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
         "XX" | "✗" | "∅" | "•" => {
             return Ok(s.a.sref(Action::NoOp));
         }
+        #[cfg(feature = "vimputer_control")]
+        "lrld" | "lrld-next" | "lrnx" | "lrld-prev" | "lrpv" => {
+            bail!("reload actions are disabled with vimputer_control")
+        }
+        #[cfg(not(feature = "vimputer_control"))]
         "lrld" => return custom(CustomAction::LiveReload, &s.a),
+        #[cfg(not(feature = "vimputer_control"))]
         "lrld-next" | "lrnx" => return custom(CustomAction::LiveReloadNext, &s.a),
+        #[cfg(not(feature = "vimputer_control"))]
         "lrld-prev" | "lrpv" => return custom(CustomAction::LiveReloadPrev, &s.a),
         "sldr" => {
             return custom(
@@ -1746,6 +1774,11 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
             parse_move_mouse_accel(&ac[1..], MoveDirection::Right, s)
         }
         MOVEMOUSE_SPEED | MOVEMOUSE_SPEED_A => parse_move_mouse_speed(&ac[1..], s),
+        #[cfg(feature = "vimputer_control")]
+        SETMOUSE | SETMOUSE_A | LIVE_RELOAD_NUM | LIVE_RELOAD_FILE => {
+            bail!("{} is disabled with vimputer_control", ac_type)
+        }
+        #[cfg(not(feature = "vimputer_control"))]
         SETMOUSE | SETMOUSE_A => parse_set_mouse(&ac[1..], s),
         DYNAMIC_MACRO_RECORD => parse_dynamic_macro_record(&ac[1..], s),
         DYNAMIC_MACRO_PLAY => parse_dynamic_macro_play(&ac[1..], s),
@@ -1774,7 +1807,9 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
         UNMOD => parse_unmod(UNMOD, &ac[1..], s),
         UNSHIFT | UNSHIFT_A => parse_unmod(UNSHIFT, &ac[1..], s),
         SUPPRESS_KEYS => parse_suppress_keys(&ac[1..], s),
+        #[cfg(not(feature = "vimputer_control"))]
         LIVE_RELOAD_NUM => parse_live_reload_num(&ac[1..], s),
+        #[cfg(not(feature = "vimputer_control"))]
         LIVE_RELOAD_FILE => parse_live_reload_file(&ac[1..], s),
         CLIPBOARD_SET => parse_clipboard_set(&ac[1..], s),
         CLIPBOARD_CMD_SET => parse_cmd(&ac[1..], s, CmdType::ClipboardSet),

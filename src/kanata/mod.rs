@@ -75,7 +75,7 @@ use std::time;
 use crate::SocketAddrWrapper;
 use crate::ValidatedArgs;
 use crate::oskbd::{KeyEvent, *};
-#[cfg(feature = "tcp_server")]
+#[cfg(any(feature = "tcp_server", all(unix, feature = "vimputer_control")))]
 use crate::tcp_server::simple_sexpr_to_json_array;
 use kanata_parser::cfg;
 use kanata_parser::cfg::list_actions::*;
@@ -147,6 +147,9 @@ pub(crate) static PRESSED_KEYS: Lazy<Mutex<HashMap<OsCode, web_time::Instant>>> 
 pub static EMERGENCY_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 pub struct Kanata {
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    pub(crate) control: Option<crate::control::Control>,
+
     /// Handle to some OS keyboard output mechanism.
     pub kbd_out: KbdOut,
     /// Paths to one or more configuration files that define kanata's behaviour.
@@ -443,6 +446,10 @@ impl Kanata {
             }
         };
 
+        Self::new_with_config(args, cfg)
+    }
+
+    fn new_with_config(args: &ValidatedArgs, cfg: Cfg) -> Result<Self> {
         let kbd_out = match KbdOut::new(
             #[cfg(any(target_os = "linux", target_os = "android"))]
             &args.symlink_path,
@@ -494,6 +501,8 @@ impl Kanata {
         }
 
         Ok(Self {
+            #[cfg(all(unix, feature = "vimputer_control"))]
+            control: None,
             kbd_out,
             cfg_paths: args.paths.clone(),
             cur_cfg_idx: 0,
@@ -623,6 +632,54 @@ impl Kanata {
         })
     }
 
+    /// Load the initial staged build for an inherited control connection.
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    pub fn new_controlled(args: &ValidatedArgs, stage: crate::control::Stage) -> Result<Self> {
+        let [path] = args.paths.as_slice() else {
+            bail!("controlled runtime requires exactly one initial config");
+        };
+        let cfg = stage.load(path)?;
+        let build_id = stage.relative(path)?.to_string_lossy().into_owned();
+        let mut engine = Self::new_with_config(args, cfg)?;
+        engine.control = Some(crate::control::Control::new(stage, build_id));
+        Ok(engine)
+    }
+
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    pub(crate) fn install_control_build(
+        &mut self,
+        path: &std::path::Path,
+        build_id: String,
+    ) -> Result<()> {
+        anyhow::ensure!(!build_id.is_empty(), "build_id must not be empty");
+        let control = self.control.as_ref().expect("control runtime");
+        let cfg = control.stage.load(path)?;
+        let previous = self.layer_info[self.layout.b().current_layer()]
+            .name
+            .clone();
+        self.apply_config(cfg, &None)?;
+        let layer = self.layer_info[self.layout.b().current_layer()]
+            .name
+            .clone();
+        let control = self.control.as_mut().expect("control runtime");
+        control.build_id = build_id;
+        if layer != previous {
+            control.emit(crate::control::ServerFrame::LayerChange {
+                active_layer: layer,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    pub(crate) fn control_status(&self) -> crate::control::Status {
+        self.control.as_ref().expect("control runtime").status(
+            self.layer_info[self.layout.b().current_layer()]
+                .name
+                .clone(),
+        )
+    }
+
     /// Create a new configuration from a file, wrapped in an Arc<Mutex<_>>
     pub fn new_arc(args: &ValidatedArgs) -> Result<Arc<Mutex<Self>>> {
         Ok(Arc::new(Mutex::new(Self::new(args)?)))
@@ -665,6 +722,8 @@ impl Kanata {
         }
 
         Ok(Self {
+            #[cfg(all(unix, feature = "vimputer_control"))]
+            control: None,
             kbd_out,
             cfg_paths: vec!["config string".into()],
             cur_cfg_idx: 0,
@@ -814,6 +873,11 @@ impl Kanata {
     }
 
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+        #[cfg(all(unix, feature = "vimputer_control"))]
+        anyhow::ensure!(
+            self.control.is_none(),
+            "controlled builds reload through install only"
+        );
         let cfg = match cfg::new_from_file(&self.cfg_paths[self.cur_cfg_idx]) {
             Ok(c) => c,
             Err(e) => {
@@ -825,6 +889,10 @@ impl Kanata {
                 bail!("failed to parse config file");
             }
         };
+        self.apply_config(cfg, _tx)
+    }
+
+    fn apply_config(&mut self, cfg: Cfg, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
         update_kbd_out(&cfg.options, &self.kbd_out)?;
         #[cfg(target_os = "windows")]
         set_win_altgr_behaviour(cfg.options.windows_opts.windows_altgr);
@@ -1990,6 +2058,16 @@ impl Kanata {
                     }
                     CustomAction::PushMessage(_message) => {
                         log::debug!("Action push-msg");
+                        #[cfg(all(unix, feature = "vimputer_control"))]
+                        let control = self.control.as_ref();
+                        #[cfg(not(all(unix, feature = "vimputer_control")))]
+                        let control = None::<()>;
+                        match control {
+                            #[cfg(all(unix, feature = "vimputer_control"))]
+                            Some(control) => control.emit(crate::control::ServerFrame::MessagePush {
+                                message: simple_sexpr_to_json_array(_message),
+                            }),
+                            _ => {
                         #[cfg(feature = "tcp_server")]
                         if let Some(tx) = _tx {
                             let message = simple_sexpr_to_json_array(_message);
@@ -2014,6 +2092,8 @@ impl Kanata {
                             "{} was used, but Kanata was compiled with TCP server disabled.",
                             PUSH_MESSAGE
                         );
+                            }
+                        }
                     }
                     CustomAction::FakeKey { coord, action } => {
                         let (x, y) = (coord.x, coord.y);
@@ -2473,6 +2553,13 @@ impl Kanata {
             self.prev_layer = cur_layer;
             self.print_layer(cur_layer);
 
+            #[cfg(all(unix, feature = "vimputer_control"))]
+            if let Some(control) = &self.control {
+                control.emit(crate::control::ServerFrame::LayerChange {
+                    active_layer: new.clone(),
+                });
+            }
+
             #[cfg(feature = "tcp_server")]
             if let Some(tx) = tx {
                 match tx.try_send(ServerMessage::LayerChange { new }) {
@@ -2516,7 +2603,7 @@ impl Kanata {
         self.last_reload_ok
     }
 
-    #[cfg(feature = "tcp_server")]
+    #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     pub fn start_notification_loop(
         rx: Receiver<ServerMessage>,
         clients: crate::tcp_server::Connections,
@@ -2561,7 +2648,7 @@ impl Kanata {
         });
     }
 
-    #[cfg(not(feature = "tcp_server"))]
+    #[cfg(not(all(feature = "tcp_server", not(feature = "vimputer_control"))))]
     pub fn start_notification_loop(
         _rx: Receiver<ServerMessage>,
         _clients: crate::tcp_server::Connections,

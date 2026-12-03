@@ -1,5 +1,5 @@
 use clap::Parser;
-#[cfg(feature = "tcp_server")]
+#[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
 use kanata_state_machine::SocketAddrWrapper;
 use std::path::PathBuf;
 
@@ -43,7 +43,7 @@ kanata.kbd in the current working directory and
 
     /// Port or full address (IP:PORT) to run the optional TCP server on. If blank,
     /// no TCP port will be listened on.
-    #[cfg(feature = "tcp_server")]
+    #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     #[arg(
         short = 'p',
         long = "port",
@@ -51,6 +51,30 @@ kanata.kbd in the current working directory and
         verbatim_doc_comment
     )]
     pub tcp_server_address: Option<SocketAddrWrapper>,
+
+    /// Directory containing staged builds and their includes.
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[arg(long)]
+    pub staged_dir: Option<PathBuf>,
+
+    /// Inherited, connected Unix stream socket.
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[arg(long)]
+    pub control_fd: Option<i32>,
+
+    #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+    #[arg(long, hide = true, requires_all = ["control_fd", "staged_dir"])]
+    pub staged_dir_fd: Option<i32>,
+
+    /// Unix socket path in the root service's runtime directory.
+    #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+    #[arg(long, conflicts_with_all = ["control_fd", "cfg", "cfg_stdin", "check"], requires_all = ["client_requirement", "staged_dir"])]
+    pub control_socket: Option<PathBuf>,
+
+    /// Code-signing requirement for clients of the root service.
+    #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+    #[arg(long, requires = "control_socket")]
+    pub client_requirement: Option<String>,
 
     /// Path for the symlink pointing to the newly-created device. If blank, no
     /// symlink will be created.
@@ -130,12 +154,20 @@ kanata.kbd in the current working directory and
     #[arg(long, verbatim_doc_comment)]
     pub macos_request_permissions: bool,
 
-    #[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+    #[cfg(all(
+        feature = "tcp_server",
+        not(feature = "vimputer_control"),
+        not(feature = "gui")
+    ))]
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
-#[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+#[cfg(all(
+    feature = "tcp_server",
+    not(feature = "vimputer_control"),
+    not(feature = "gui")
+))]
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Send a message to the TCP server of a running kanata and exit.
@@ -211,7 +243,11 @@ mod tests {
         assert!(help.contains("--macos-request-permissions"));
     }
 
-    #[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+    #[cfg(all(
+        feature = "tcp_server",
+        not(feature = "vimputer_control"),
+        not(feature = "gui")
+    ))]
     #[test]
     fn msg_subcommand() {
         let args =
@@ -219,14 +255,22 @@ mod tests {
         assert!(matches!(args.command, Some(Command::Msg(_))));
     }
 
-    #[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+    #[cfg(all(
+        feature = "tcp_server",
+        not(feature = "vimputer_control"),
+        not(feature = "gui")
+    ))]
     #[test]
     fn no_subcommand_by_default() {
         let args = Args::try_parse_from(["kanata", "-c", "test.kbd"]).unwrap();
         assert!(args.command.is_none());
     }
 
-    #[cfg(all(feature = "tcp_server", not(feature = "gui")))]
+    #[cfg(all(
+        feature = "tcp_server",
+        not(feature = "vimputer_control"),
+        not(feature = "gui")
+    ))]
     #[test]
     fn msg_conflicts_with_daemon_args() {
         let res = Args::try_parse_from(["kanata", "-c", "test.kbd", "msg", "-p", "1", "hello"]);

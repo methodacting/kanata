@@ -1,8 +1,13 @@
+#[cfg(all(feature = "vimputer_control", feature = "cmd"))]
+compile_error!("vimputer_control and cmd cannot be enabled together");
+
 use anyhow::{Error, Result, anyhow};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+#[cfg(all(unix, feature = "vimputer_control"))]
+pub mod control;
 pub mod gamepad;
 #[cfg(all(target_os = "windows", feature = "gui"))]
 pub mod gui;

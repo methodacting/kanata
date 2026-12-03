@@ -1248,6 +1248,8 @@ fn set_hid_caps_lock_state(state: bool) -> io::Result<()> {
 
 #[cfg(all(not(feature = "simulated_output"), not(feature = "passthru_ahk")))]
 pub struct KbdOut {
+    #[cfg(feature = "vimputer_control")]
+    shutdown_keys: std::collections::HashSet<(u32, u32)>,
     output_pressed_since: HashMap<OsCode, Instant>,
     caps_lock_state: Option<bool>,
     /// Press that the next same-button press is compared against, to decide
@@ -1356,6 +1358,8 @@ fn drop_if_sink_disconnected(
 impl KbdOut {
     pub fn new() -> Result<Self, io::Error> {
         Ok(KbdOut {
+            #[cfg(feature = "vimputer_control")]
+            shutdown_keys: Default::default(),
             output_pressed_since: HashMap::default(),
             caps_lock_state: get_hid_caps_lock_state(),
             last_click: None,
@@ -1398,6 +1402,15 @@ impl KbdOut {
                 io::ErrorKind::NotConnected,
                 "DriverKit virtual keyboard not ready (sink disconnected)",
             ));
+        }
+        #[cfg(feature = "vimputer_control")]
+        if rc == 0 {
+            let usage = (event.page, event.code);
+            if event.value == KeyValue::Press as u64 {
+                self.shutdown_keys.insert(usage);
+            } else if event.value == KeyValue::Release as u64 {
+                self.shutdown_keys.remove(&usage);
+            }
         }
         Ok(())
     }
@@ -1496,6 +1509,29 @@ impl KbdOut {
         }
 
         self.output_pressed_since.clear();
+    }
+
+    #[cfg(feature = "vimputer_control")]
+    pub(crate) fn release_shutdown_output(&mut self) {
+        self.release_tracked_output_keys("shutdown");
+        for (page, code) in std::mem::take(&mut self.shutdown_keys) {
+            let event = InputEvent {
+                value: 0,
+                page,
+                code,
+                device_hash: 0,
+            };
+            if let Err(error) = self.write(event) {
+                log::warn!("shutdown HID release failed: {error}");
+            }
+        }
+        for button in [Btn::Left, Btn::Right, Btn::Mid, Btn::Backward, Btn::Forward] {
+            if self.button_path[Self::button_index(button)].is_some()
+                && let Err(error) = self.release_btn(button)
+            {
+                log::warn!("shutdown button release failed: {error}");
+            }
+        }
     }
 
     pub fn send_unicode(&mut self, c: char) -> Result<(), io::Error> {
