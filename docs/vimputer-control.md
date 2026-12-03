@@ -34,6 +34,9 @@ first, then Input Monitoring on a later invocation if still needed. It exits
 successfully without reading a config, opening keyboard devices, or starting
 a control transport.
 
+Open the bundle with `--permission-check <result-file>` to write
+`{"accessibility": bool, "inputMonitoring": bool}` and exit without prompting.
+
 ### Park
 
 ```json

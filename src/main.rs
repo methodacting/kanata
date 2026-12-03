@@ -342,6 +342,11 @@ mod cli {
 pub fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(target_os = "macos")]
+    if let Some(path) = args.permission_check.as_ref() {
+        oskbd::write_keyboard_permissions(path)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
     if args.request_permissions {
         if let Err(error) = oskbd::request_keyboard_permissions() {
             eprintln!("{error:#}");

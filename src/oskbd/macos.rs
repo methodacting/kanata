@@ -315,6 +315,16 @@ pub(crate) fn input_monitoring_is_granted() -> bool {
     input_monitoring_access() == K_IOHID_ACCESS_TYPE_GRANTED
 }
 
+/// Report the process's current keyboard grants without requesting access.
+pub fn write_keyboard_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    let accessibility = accessibility_is_trusted();
+    let input_monitoring = input_monitoring_is_granted();
+    std::fs::write(
+        path,
+        format!(r#"{{"accessibility":{accessibility},"inputMonitoring":{input_monitoring}}}"#),
+    )
+}
+
 fn request_input_monitoring_access() -> bool {
     // SAFETY: The request type is an IOKit constant with no other preconditions.
     unsafe { IOHIDRequestAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) }

@@ -159,6 +159,15 @@ kanata.kbd in the current working directory and
     #[arg(long)]
     pub request_permissions: bool,
 
+    /// Write macOS keyboard permission status as JSON and exit without prompting.
+    #[cfg(target_os = "macos")]
+    #[arg(
+        long,
+        value_name = "RESULT_FILE",
+        conflicts_with = "request_permissions"
+    )]
+    pub permission_check: Option<PathBuf>,
+
     #[cfg(all(
         feature = "tcp_server",
         not(feature = "vimputer_control"),
