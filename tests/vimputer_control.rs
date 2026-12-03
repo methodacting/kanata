@@ -426,3 +426,129 @@ fn atomic_install_keeps_assigned_virtual_keys() {
         json!({"type":"message_push","generation":9,"message":["b-default"]})
     );
 }
+
+#[test]
+fn capture_swallows_keys_and_returns_input() {
+    let stage = tempfile::tempdir().unwrap();
+    std::fs::write(
+        stage.path().join("capture.kbd"),
+        "(defsrc lmet tab a) (deflayer base lmet tab a)",
+    )
+    .unwrap();
+    let args = ValidatedArgs {
+        paths: vec!["capture.kbd".into()],
+        #[cfg(feature = "tcp_server")]
+        tcp_server_address: None,
+        nodelay: true,
+    };
+    let engine = Arc::new(Mutex::new(
+        Kanata::new_controlled(&args, control::Stage::open(stage.path()).unwrap()).unwrap(),
+    ));
+    let (keys, input) = sync_channel(16);
+    let (mut writer, socket) = UnixStream::pair().unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(writer.try_clone().unwrap());
+    Kanata::start_processing_loop(engine.clone(), input, None, true);
+    let _installed = control::serve_inherited(socket, engine.clone(), keys.clone()).unwrap();
+    let input = |code, phase| keys.send(KeyEvent::new(code, phase)).unwrap();
+    let wait_for_output = |count| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let output: Vec<_> = engine
+                .lock()
+                .kbd_out
+                .outputs
+                .events
+                .iter()
+                .filter(|event| !event.starts_with("t:"))
+                .cloned()
+                .collect();
+            if output.len() >= count {
+                return output;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} outputs, saw {output:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    send(
+        &mut writer,
+        json!({"id":1,"verb":"install","path":"capture.kbd","build_id":"capture","generation":7,"hold":[]}),
+    );
+    assert_eq!(response(&mut reader, 1)["type"], "ok");
+    input(OsCode::KEY_LEFTMETA, KeyValue::Press);
+    assert_eq!(wait_for_output(1), ["out:↓LGui"]);
+
+    send(
+        &mut writer,
+        json!({"id":2,"verb":"capture_start","session":12,"idle_ms":30000}),
+    );
+    assert_eq!(receive(&mut reader)["type"], "ok");
+    input(OsCode::KEY_TAB, KeyValue::Press);
+    input(OsCode::KEY_TAB, KeyValue::Release);
+    for phase in ["down", "up"] {
+        assert_eq!(
+            receive(&mut reader),
+            json!({"type":"capture_key","session":12,"generation":7,"key":"tab","code":OsCode::KEY_TAB.as_u16(),"phase":phase})
+        );
+    }
+    input(OsCode::KEY_LEFTMETA, KeyValue::Release);
+    assert_eq!(
+        wait_for_output(2),
+        ["out:↓LGui", "out:↑LGui"],
+        "captured Tab reached the layout or the pre-capture modifier did not release"
+    );
+    send(
+        &mut writer,
+        json!({"id":3,"verb":"capture_stop","session":12}),
+    );
+    assert_eq!(
+        receive(&mut reader),
+        json!({"type":"capture_ended","session":12,"generation":7,"reason":"stopped"})
+    );
+    assert_eq!(receive(&mut reader)["type"], "ok");
+
+    send(
+        &mut writer,
+        json!({"id":4,"verb":"capture_start","session":13,"idle_ms":60}),
+    );
+    assert_eq!(receive(&mut reader)["type"], "ok");
+    assert_eq!(
+        receive(&mut reader),
+        json!({"type":"capture_ended","session":13,"generation":7,"reason":"expired"})
+    );
+    input(OsCode::KEY_A, KeyValue::Press);
+    input(OsCode::KEY_A, KeyValue::Release);
+    assert_eq!(wait_for_output(4)[2..], ["out:↓A", "out:↑A"]);
+
+    send(
+        &mut writer,
+        json!({"id":5,"verb":"capture_start","session":14,"idle_ms":30000}),
+    );
+    assert_eq!(receive(&mut reader)["type"], "ok");
+    drop((writer, reader));
+    // Admission of a new connection synchronizes with teardown of the old one.
+    let (replacement, socket) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let _installed = loop {
+        match control::serve_inherited(socket.try_clone().unwrap(), engine.clone(), keys.clone()) {
+            Ok(installed) => break installed,
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "previous client did not disconnect: {error:#}"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    input(OsCode::KEY_A, KeyValue::Press);
+    input(OsCode::KEY_A, KeyValue::Release);
+    assert_eq!(wait_for_output(6)[4..], ["out:↓A", "out:↑A"]);
+    drop(replacement);
+}

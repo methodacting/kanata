@@ -1,4 +1,7 @@
 //! Vimputer's restricted local protocol. See docs/vimputer-control.md.
+mod capture;
+pub(crate) use capture::CaptureEnd;
+use capture::{Capture, CapturePhase, HeldKeys};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -52,6 +55,15 @@ enum Request {
     Status {
         id: u64,
     },
+    CaptureStart {
+        id: u64,
+        session: u64,
+        idle_ms: u64,
+    },
+    CaptureStop {
+        id: u64,
+        session: u64,
+    },
 }
 
 impl Request {
@@ -60,6 +72,8 @@ impl Request {
             Self::Install { id, .. }
             | Self::Status { id }
             | Self::Park { id }
+            | Self::CaptureStart { id, .. }
+            | Self::CaptureStop { id, .. }
             | Self::Resume { id, .. } => id,
         }
     }
@@ -70,6 +84,8 @@ impl Request {
             Self::Install { id, .. }
             | Self::Status { id }
             | Self::Park { id }
+            | Self::CaptureStart { id, .. }
+            | Self::CaptureStop { id, .. }
             | Self::Resume { id, .. } => id,
         };
         std::mem::replace(id, new_id)
@@ -114,6 +130,18 @@ pub(crate) enum ServerFrame {
     LayerChange {
         generation: Option<u64>,
         active_layer: String,
+    },
+    CaptureKey {
+        session: u64,
+        generation: u64,
+        key: String,
+        code: u32,
+        phase: CapturePhase,
+    },
+    CaptureEnded {
+        session: u64,
+        generation: u64,
+        reason: CaptureEnd,
     },
     EngineExited {
         generation: Option<u64>,
@@ -170,6 +198,8 @@ pub(crate) struct Control {
     pub(crate) generation: Option<u64>,
     client: Option<Client>,
     install_events: Option<Vec<ServerFrame>>,
+    capture: Option<Capture>,
+    held_keys: HeldKeys,
 }
 
 impl Control {
@@ -180,6 +210,8 @@ impl Control {
             generation: None,
             client: None,
             install_events: None,
+            capture: None,
+            held_keys: HeldKeys::default(),
         }
     }
 
@@ -201,6 +233,7 @@ impl Control {
     }
 
     pub(crate) fn begin_install(&mut self, build_id: String, generation: u64) {
+        self.end_capture(CaptureEnd::Stopped);
         self.build_id = build_id;
         self.generation = Some(generation);
         self.install_events = Some(Vec::new());
@@ -330,40 +363,52 @@ pub fn serve_inherited(
         let _ = socket.shutdown(Shutdown::Both);
     });
     std::thread::spawn(move || {
+        let wake = || {
+            // A full queue is already runnable. An empty one needs a signal.
+            let _ = wakeup.try_send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp));
+        };
         let mut installed = Some(installed);
         let mut line = Vec::new();
         while let Ok(true) = read_frame(&mut reader, &mut line, MAX_REQUEST_BYTES as u64) {
             let request = serde_json::from_slice::<Request>(&line);
             let install = matches!(&request, Ok(Request::Install { .. }));
+            let capture = matches!(
+                &request,
+                Ok(Request::CaptureStart { .. } | Request::CaptureStop { .. })
+            );
             let mut engine = kanata.lock();
             let reply = match request {
                 Ok(request) => dispatch(&mut engine, request),
                 Err(_) => invalid_request(&line),
             };
-            let wake = install && matches!(reply, ServerFrame::Ok { .. });
+            let success = matches!(reply, ServerFrame::Ok { .. });
             let sent = engine
                 .control
                 .as_mut()
                 .expect("control runtime")
                 .send_reply(reply);
             drop(engine);
-            if wake {
-                let _ = wakeup.try_send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp));
+            if (install || capture) && success {
+                wake();
             }
             if !sent {
                 break;
             }
-            if wake && let Some(installed) = installed.take() {
+            if install
+                && success
+                && let Some(installed) = installed.take()
+            {
                 let _ = installed.try_send(());
             }
         }
+        {
+            let mut engine = kanata.lock();
+            let control = engine.control.as_mut().expect("control runtime");
+            control.end_capture(CaptureEnd::Disconnected);
+            control.client = None;
+        }
+        wake();
         let _ = reader.get_ref().shutdown(Shutdown::Both);
-        kanata
-            .lock()
-            .control
-            .as_mut()
-            .expect("control runtime")
-            .client = None;
     });
     Ok(first_install)
 }
@@ -387,6 +432,26 @@ fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
             };
         }
         Request::Status { id } => (id, Ok(())),
+        Request::CaptureStart {
+            id,
+            session,
+            idle_ms,
+        } => (
+            id,
+            engine
+                .control
+                .as_mut()
+                .expect("control runtime")
+                .start_capture(session, idle_ms),
+        ),
+        Request::CaptureStop { id, session } => (
+            id,
+            engine
+                .control
+                .as_mut()
+                .expect("control runtime")
+                .stop_capture(session),
+        ),
     };
     if let Err(error) = result {
         return ServerFrame::Error {

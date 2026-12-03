@@ -162,15 +162,23 @@ impl Kanata {
                     break true;
                 }
 
+                // Capture and passthrough share the install lock. Unmapped
+                // HID keys would otherwise bypass the processing queue.
+                let mut engine = kanata.lock();
                 let mut key_event = match KeyEvent::try_from(event) {
                     Ok(mut ev) => {
                         ev.set_device_id(kb.device_id_for_hash(event.device_hash));
                         ev
                     }
                     _ => {
+                        #[cfg(feature = "vimputer_control")]
+                        if let Some(control) = &mut engine.control
+                            && control.capture_hid_key(event, None)
+                        {
+                            continue;
+                        }
                         log::debug!("{event:?} is unrecognized!");
-                        let mut kanata = kanata.lock();
-                        match kanata.kbd_out.write(event) {
+                        match engine.kbd_out.write(event) {
                             Ok(()) => continue,
                             Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
                                 log::warn!(
@@ -183,14 +191,20 @@ impl Kanata {
                     }
                 };
 
+                #[cfg(feature = "vimputer_control")]
+                if let Some(control) = &mut engine.control {
+                    if control.capture_hid_key(event, Some(&key_event)) {
+                        continue;
+                    }
+                    key_event.capture_checked = true;
+                }
+
                 check_for_exit(&key_event);
 
                 if key_event.value == KeyValue::Repeat && !allow_hardware_repeat {
                     continue;
                 }
 
-                // Classify passthrough with the same lock that installs layouts.
-                let mut engine = kanata.lock();
                 if !MAPPED_KEYS.lock().contains(&key_event.code) {
                     log::debug!("{key_event:?} is not mapped");
                     match engine.kbd_out.write(event) {
@@ -269,6 +283,10 @@ impl Kanata {
                 kanata
                     .kbd_out
                     .release_tracked_output_keys("output-backend-recovery");
+                #[cfg(feature = "vimputer_control")]
+                if let Some(control) = &mut kanata.control {
+                    control.clear_held_hid_keys();
+                }
             }
             PRESSED_KEYS.lock().clear();
 

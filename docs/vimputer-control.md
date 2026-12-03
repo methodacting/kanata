@@ -10,7 +10,7 @@ Build Kanata with Cargo's `vimputer_control` feature. The build disables the TCP
 
 ## Framing
 
-Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must fit in 16,384 bytes. An oversized or unterminated line closes the connection. Each request supplies an unsigned 64-bit `id`. Use distinct IDs for outstanding requests. Replies include their request ID. Events share the stream and can interleave with replies. One authorized client at a time can connect to the service. Disconnecting the client leaves a running child alone. A slow client can be disconnected.
+Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must fit in 16,384 bytes. An oversized or unterminated line closes the connection. Each request supplies an unsigned 64-bit `id`. Use distinct IDs for outstanding requests. Replies include their request ID. Events share the stream and can interleave with replies. One authorized client at a time can connect to the service. Disconnecting the client cancels its capture and normally leaves the engine running. A slow client can be disconnected.
 
 ## Service lifecycle
 
@@ -43,7 +43,7 @@ The service emits one `engine_exited` when it observes an unexpected exit. `gene
 
 ## Engine requests
 
-A direct connection accepts `install` and `status`. The service relays them to its running child. When parked, it answers `status` itself and returns an error for `install`. Use `resume` with the desired build to start again.
+A direct connection accepts `install`, `status`, `capture_start` and `capture_stop`. The service relays them to its running child. When parked, it answers `status` itself and returns an error for the other three verbs. Use `resume` with the desired build to start again.
 
 ### Install
 
@@ -66,6 +66,29 @@ Install takes the engine lock through parsing, validation, releasing prior outpu
 ```
 
 Running status includes the engine PID, installed build ID, generation and active layer name. Parked status is `{"state":"parked"}` and has no engine or loaded build.
+
+### Capture
+
+```json
+{"id":6,"verb":"capture_start","session":42,"idle_ms":10000}
+{"type":"ok","id":6,"status":{"state":"running","pid":1234,"build_id":"build-8","generation":8,"active_layer":"base"}}
+{"type":"capture_key","session":42,"generation":8,"key":"tab","code":15,"phase":"down"}
+{"type":"capture_key","session":42,"generation":8,"key":"tab","code":15,"phase":"up"}
+{"id":7,"verb":"capture_stop","session":42}
+{"type":"capture_ended","session":42,"generation":8,"reason":"stopped"}
+{"type":"ok","id":7,"status":{"state":"running","pid":1234,"build_id":"build-8","generation":8,"active_layer":"base"}}
+```
+
+Both requests take a client-supplied unsigned 64-bit `session`. `idle_ms` is an integer from 1 through 30000. Start requires a successful install and an idle recorder. Stop takes the active session ID and succeeds idempotently when there is no active session. A different active session is an error.
+
+After the start reply, Kanata reports the down and up edges of physical keys before remapping and consumes them before either layout or OS output. `key` is the lowercase Kanata `OsCode` name and `code` is its platform-specific numeric code, including consumer keys. For keyboard and consumer HID usages without an `OsCode` on macOS, the name is `hid:<page>:<usage>` (hexadecimal) and the code is the numeric usage. Mouse input stays on the usual path. Hardware repeats produce no new edges. A release follows the disposition of its press. A key already held before capture releases normally without an event. If capture ends with a key still down, its later release is consumed without an event, including across a new session.
+
+```json
+{"type":"capture_ended","session":43,"generation":8,"reason":"expired"}
+{"type":"capture_ended","session":44,"generation":8,"reason":"disconnected"}
+```
+
+The idle timer starts at acceptance and resets on each captured edge. Explicit stop, park and a successful install end capture with `stopped`. A failed install leaves the session in place. The event carries the generation capture started in, so a successful install can produce the previous generation's `capture_ended` before its reply. If the service loses its child channel during capture, it reports `disconnected` to the current client when the child has sent no terminal event. Closing the client connection returns input to the engine and discards that client's pending capture events. Capture events are delivered only to the owning connection and are never replayed.
 
 ### Errors
 

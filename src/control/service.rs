@@ -1,7 +1,7 @@
 //! The launchd process owns the socket and at most one engine child.
 use super::{
-    EngineExit, MAX_PENDING_MESSAGES, MAX_REQUEST_BYTES, Request, ServerFrame, Stage, Status,
-    invalid_request, macos, read_frame, write_frame,
+    CaptureEnd, EngineExit, MAX_PENDING_MESSAGES, MAX_REQUEST_BYTES, Request, ServerFrame, Stage,
+    Status, invalid_request, macos, read_frame, write_frame,
 };
 use anyhow::{Context, Result, bail, ensure};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -109,6 +109,7 @@ struct Engine {
     channel: Connection,
     next_id: u64,
     generation: Option<u64>,
+    capture: Option<(u64, u64)>, // session and its installed generation
 }
 
 impl Engine {
@@ -142,6 +143,7 @@ impl Engine {
             channel,
             next_id: 0,
             generation: None,
+            capture: None,
         })
     }
 
@@ -183,6 +185,10 @@ impl Engine {
         // by the client or a later client connection.
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
+        let capture_start = match &request {
+            Request::CaptureStart { session, .. } => Some(*session),
+            _ => None,
+        };
         let client_id = request.replace_id(id);
         write_frame(&mut self.channel.socket, &request).context("send to Kanata engine")?;
         let deadline = Instant::now() + ENGINE_REPLY_TIMEOUT;
@@ -192,6 +198,9 @@ impl Engine {
                     ServerFrame::Ok { id: reply, status } if reply == id => {
                         if let Status::Running { generation, .. } = &status {
                             self.generation = *generation;
+                            if let Some(capture) = capture_start.zip(*generation) {
+                                self.capture = Some(capture);
+                            }
                         }
                         return Ok(ServerFrame::Ok {
                             id: client_id,
@@ -207,13 +216,68 @@ impl Engine {
                             error,
                         });
                     }
-                    frame => relay_event(client, frame),
+                    frame => self.relay_event(client, frame),
                 },
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("Kanata engine disconnected"),
             }
         }
         bail!("Kanata engine reply interrupted or timed out")
+    }
+
+    fn relay_event(&mut self, client: &mut Option<Connection>, frame: ServerFrame) {
+        match frame {
+            ServerFrame::CaptureEnded {
+                session,
+                generation,
+                ..
+            } => {
+                if self.capture != Some((session, generation)) {
+                    return;
+                }
+                self.capture = None;
+            }
+            ServerFrame::CaptureKey {
+                session,
+                generation,
+                ..
+            } if self.capture != Some((session, generation)) => return,
+            ServerFrame::MessagePush { .. }
+            | ServerFrame::LayerChange { .. }
+            | ServerFrame::CaptureKey { .. } => {}
+            _ => return,
+        }
+        send_client(client, &frame);
+    }
+
+    fn capture_disconnected(&mut self, client: &mut Option<Connection>) {
+        if let Some((session, generation)) = self.capture.take() {
+            send_client(
+                client,
+                &ServerFrame::CaptureEnded {
+                    session,
+                    generation,
+                    reason: CaptureEnd::Disconnected,
+                },
+            );
+        }
+    }
+
+    fn stop_capture(
+        &mut self,
+        client: &mut Option<Connection>,
+        stopping: &AtomicBool,
+    ) -> Result<()> {
+        let Some((session, _)) = self.capture else {
+            return Ok(());
+        };
+        let reply = self.request(Request::CaptureStop { id: 0, session }, client, stopping);
+        match reply {
+            Ok(ServerFrame::Ok { .. }) => Ok(()),
+            Ok(ServerFrame::Error { error, .. }) => bail!("stop Kanata capture: {error}"),
+            Ok(_) => unreachable!("request returns only replies"),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -230,15 +294,6 @@ fn send_client(client: &mut Option<Connection>, frame: &ServerFrame) {
         && write_frame(&mut connection.socket, frame).is_err()
     {
         *client = None;
-    }
-}
-
-fn relay_event(client: &mut Option<Connection>, frame: ServerFrame) {
-    if matches!(
-        frame,
-        ServerFrame::MessagePush { .. } | ServerFrame::LayerChange { .. }
-    ) {
-        send_client(client, &frame);
     }
 }
 
@@ -263,6 +318,17 @@ fn serve(
     let mut engine: Option<Engine> = None;
     let mut client: Option<Connection> = None;
     while !stopping.load(Ordering::Relaxed) {
+        // Cancel the departed client's capture before accepting a new client.
+        if client.is_none()
+            && let Some(running) = &mut engine
+            && let Err(error) = running.stop_capture(&mut client, stopping)
+        {
+            log::warn!("failed to stop disconnected client's capture: {error:#}");
+            let _ = running.channel.socket.shutdown(Shutdown::Both);
+            running.stop()?;
+            engine = None;
+        }
+
         let mut active = false;
         match listener.accept() {
             Ok((socket, _)) => {
@@ -286,12 +352,13 @@ fn serve(
                 Ok(line) => {
                     active = true;
                     if let Ok(frame) = serde_json::from_slice(&line) {
-                        relay_event(&mut client, frame);
+                        running.relay_event(&mut client, frame);
                     }
                 }
                 // The read thread drains the socket before closing the queue.
                 // Report exit after relaying those final events.
                 Err(TryRecvError::Disconnected) => {
+                    running.capture_disconnected(&mut client);
                     if let Some(status) = running.child.try_wait()? {
                         let exit = exited(status, running.generation);
                         engine = None;
@@ -348,12 +415,16 @@ fn dispatch(
     match request {
         Request::Park { .. } => {
             if let Some(running) = engine {
+                if let Err(error) = running.stop_capture(client, stopping) {
+                    log::warn!("failed to stop capture before park: {error:#}");
+                    running.capture_disconnected(client);
+                }
                 running.stop()?;
                 // Only the reaped child holds the remote endpoint, so the
                 // reader can drain its final frames without waiting for input.
-                for line in &running.channel.incoming {
+                while let Ok(line) = running.channel.incoming.recv() {
                     if let Ok(frame) = serde_json::from_slice(&line) {
-                        relay_event(client, frame);
+                        running.relay_event(client, frame);
                     }
                 }
                 *engine = None;
@@ -394,9 +465,22 @@ fn dispatch(
             reply
         }
         Request::Status { .. } if engine.is_none() => Ok(parked()),
-        request => engine
-            .as_mut()
-            .context("engine is parked")?
-            .request(request, client, stopping),
+        request => {
+            let running = engine.as_mut().context("engine is parked")?;
+            let capture = matches!(
+                request,
+                Request::CaptureStart { .. } | Request::CaptureStop { .. }
+            );
+            let reply = running.request(request, client, stopping);
+            if capture && reply.is_err() {
+                // A lost reply leaves the result of the verb unknown. Closing
+                // the child socket cancels any capture the child accepted.
+                running.capture_disconnected(client);
+                let _ = running.channel.socket.shutdown(Shutdown::Both);
+                running.stop()?;
+                *engine = None;
+            }
+            reply
+        }
     }
 }

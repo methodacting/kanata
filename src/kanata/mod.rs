@@ -2827,8 +2827,17 @@ impl Kanata {
 
             let mut events = Vec::new();
             let err = loop {
+                #[cfg(all(unix, feature = "vimputer_control"))]
+                let capture_timeout;
                 let can_block = {
                     let mut k = kanata.lock();
+                    #[cfg(all(unix, feature = "vimputer_control"))]
+                    {
+                        capture_timeout = k
+                            .control
+                            .as_mut()
+                            .and_then(crate::control::Control::capture_timeout);
+                    }
                     k.can_block_update_idle_waiting(ms_elapsed)
                 };
                 if can_block {
@@ -2840,7 +2849,20 @@ impl Kanata {
                     kanata.lock().win_synchronize_keystates();
 
                     log::trace!("blocking on channel");
-                    match rx.recv() {
+                    #[cfg(all(unix, feature = "vimputer_control"))]
+                    let next = match capture_timeout {
+                        Some(timeout) => match rx.recv_timeout(timeout) {
+                            Ok(event) => Ok(event),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                Err(std::sync::mpsc::RecvError)
+                            }
+                        },
+                        None => rx.recv(),
+                    };
+                    #[cfg(not(all(unix, feature = "vimputer_control")))]
+                    let next = rx.recv();
+                    match next {
                         Ok(kev) => {
                             collect_and_sort_events(kev, &rx, &mut events);
 
@@ -2877,6 +2899,13 @@ impl Kanata {
 
                             let mut event_error = None;
                             for ev in &events {
+                                #[cfg(all(unix, feature = "vimputer_control"))]
+                                if !ev.capture_checked
+                                    && let Some(control) = &mut k.control
+                                    && control.capture_key(ev)
+                                {
+                                    continue;
+                                }
                                 if let Err(e) = k.handle_input_event(ev) {
                                     event_error = Some(e);
                                     break;
@@ -2946,6 +2975,13 @@ impl Kanata {
 
                             let mut event_error = None;
                             for ev in &events {
+                                #[cfg(all(unix, feature = "vimputer_control"))]
+                                if !ev.capture_checked
+                                    && let Some(control) = &mut k.control
+                                    && control.capture_key(ev)
+                                {
+                                    continue;
+                                }
                                 if let Err(e) = k.handle_input_event(ev) {
                                     event_error = Some(e);
                                     break;

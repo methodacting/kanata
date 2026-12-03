@@ -69,6 +69,18 @@ impl Kanata {
                     }
                 };
 
+                #[cfg(feature = "vimputer_control")]
+                let key_event = {
+                    let mut event = key_event;
+                    if let Some(control) = &mut engine.control {
+                        if control.capture_key(&event) {
+                            continue;
+                        }
+                        event.capture_checked = true;
+                    }
+                    event
+                };
+
                 check_for_exit(&key_event);
 
                 if key_event.value == KeyValue::Repeat && !allow_hardware_repeat {

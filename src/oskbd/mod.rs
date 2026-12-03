@@ -105,6 +105,10 @@ use kanata_parser::keys::OsCode;
 pub struct KeyEvent {
     pub code: OsCode,
     pub value: KeyValue,
+    // Native input is checked before its passthrough decision. The processing
+    // loop also accepts events from producers that have no passthrough path.
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    pub(crate) capture_checked: bool,
     #[cfg(not(all(target_os = "windows", not(feature = "interception_driver"))))]
     device_id: Option<std::num::NonZeroU8>,
 }
@@ -115,6 +119,8 @@ impl KeyEvent {
         Self {
             code,
             value,
+            #[cfg(all(unix, feature = "vimputer_control"))]
+            capture_checked: false,
             #[cfg(not(all(target_os = "windows", not(feature = "interception_driver"))))]
             device_id: None,
         }
