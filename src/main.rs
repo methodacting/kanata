@@ -304,9 +304,8 @@ mod cli {
 
         Kanata::start_processing_loop(kanata_arc.clone(), rx, ntx, args.nodelay);
 
-        // Started after the processing loop so the first controller event has
-        // somewhere to go, and before the keyboard event loop, which does not
-        // return.
+        // The simulated Unix backend never opens keyboard, mouse or controller devices.
+        #[cfg(not(all(unix, feature = "simulated_input")))]
         Kanata::start_gamepad_handling_if_configured(&kanata_arc, tx.clone());
 
         if let (Some(server), Some(nrx)) = (server, nrx) {
@@ -317,6 +316,17 @@ mod cli {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sd_notify::notify(true, &[sd_notify::NotifyState::Ready])?;
 
+        #[cfg(all(unix, feature = "simulated_input"))]
+        {
+            // Control keeps waking the processing loop through its own sender.
+            let _input = tx;
+            log::info!("using device-free simulated input");
+            loop {
+                std::thread::park();
+            }
+        }
+
+        #[cfg(not(all(unix, feature = "simulated_input")))]
         Kanata::event_loop(kanata_arc, tx)
     }
 
