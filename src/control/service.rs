@@ -34,6 +34,17 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
         |socket| requirement.authorizes(socket),
         &stage,
         |control_fd, stage_fd, root, config| {
+            // This is the same signed launchd executable as the child. Check
+            // here so a build acknowledgement never masks a missing grant.
+            crate::oskbd::ensure_input_monitoring_permission()
+                .map_err(|error| {
+                    log::warn!("{error:#}");
+                    anyhow::anyhow!("input_monitoring_required")
+                })?;
+            crate::oskbd::ensure_accessibility_permission().map_err(|error| {
+                log::warn!("{error:#}");
+                anyhow::anyhow!("accessibility_required")
+            })?;
             let mut command = Command::new(&executable);
             command
                 .arg("--control-fd")
@@ -46,7 +57,7 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
                 .arg(config)
                 .args(["--nodelay", "--no-wait"])
                 .stdin(Stdio::null());
-            command
+            Ok(command)
         },
         &stopping,
     )
@@ -71,7 +82,7 @@ pub fn run_simulated(
                 .is_none_or(|req| req.authorizes(socket))
         },
         &stage,
-        command,
+        |control_fd, stage_fd, root, config| Ok(command(control_fd, stage_fd, root, config)),
         stopping,
     )
 }
@@ -116,14 +127,14 @@ impl Engine {
     fn spawn(
         stage: &Stage,
         config: &Path,
-        command: &impl Fn(RawFd, RawFd, &Path, &Path) -> Command,
+        command: &impl Fn(RawFd, RawFd, &Path, &Path) -> Result<Command>,
     ) -> Result<Self> {
         let path = stage.relative(config)?;
         let (root, stage_fd) = stage.inherited_parts();
         let (socket, inherited) = UnixStream::pair()?;
         let control_fd = inherited.as_raw_fd();
         let channel = Connection::new(socket, u64::MAX)?;
-        let mut command = command(control_fd, stage_fd, root, path);
+        let mut command = command(control_fd, stage_fd, root, path)?;
         // Only the child copy loses close-on-exec. The parent keeps both
         // descriptors owned and CLOEXEC until spawn returns.
         unsafe {
@@ -311,7 +322,7 @@ fn serve(
     listener: UnixListener,
     authorize: impl Fn(&UnixStream) -> bool,
     stage: &Stage,
-    command: impl Fn(RawFd, RawFd, &Path, &Path) -> Command,
+    command: impl Fn(RawFd, RawFd, &Path, &Path) -> Result<Command>,
     stopping: &AtomicBool,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
@@ -404,7 +415,7 @@ fn dispatch(
     engine: &mut Option<Engine>,
     client: &mut Option<Connection>,
     stage: &Stage,
-    command: &impl Fn(RawFd, RawFd, &Path, &Path) -> Command,
+    command: &impl Fn(RawFd, RawFd, &Path, &Path) -> Result<Command>,
     stopping: &AtomicBool,
 ) -> Result<ServerFrame> {
     let id = request.id();

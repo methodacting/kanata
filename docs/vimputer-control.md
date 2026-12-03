@@ -23,6 +23,11 @@ Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must
 
 When parked, the service starts a child with the requested initial config over its own inherited socketpair. It sends the child `install` with the supplied path, build ID, generation and hold list, then relays the reply. The new child waits for that install before starting input. If already running, the service sends `install` to the existing child. The successful reply confirms the install. Device discovery and seizure follow the stock input backend.
 
+Before spawning a child, the macOS launchd service checks the signed Kanata
+executable's privacy grants. An error with `error: "input_monitoring_required"`
+or `error: "accessibility_required"` means that the named grant is missing.
+The service remains parked.
+
 ### Park
 
 ```json

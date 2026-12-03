@@ -311,7 +311,7 @@ pub enum AccessibilityPermissionStatus {
 /// Monitoring. For a root/LaunchDaemon context that call cannot
 /// display a UI prompt and will return false; the returned error
 /// message then tells the user where to grant it manually.
-fn ensure_input_monitoring_permission() -> Result<(), anyhow::Error> {
+pub(crate) fn ensure_input_monitoring_permission() -> Result<(), anyhow::Error> {
     const HINT: &str = "Enable kanata in System Settings -> Privacy & Security -> \
          Input Monitoring, then re-run kanata.";
     // SAFETY: plain FFI call with a scalar arg; the symbol is present
@@ -409,7 +409,7 @@ pub fn request_accessibility_permission() -> Result<AccessibilityPermissionStatu
     }
 }
 
-fn ensure_accessibility_permission() -> Result<(), anyhow::Error> {
+pub(crate) fn ensure_accessibility_permission() -> Result<(), anyhow::Error> {
     match request_accessibility_permission()? {
         AccessibilityPermissionStatus::Trusted => Ok(()),
         AccessibilityPermissionStatus::Requested => Err(anyhow!(
