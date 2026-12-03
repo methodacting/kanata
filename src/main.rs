@@ -276,7 +276,13 @@ mod cli {
         #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
         control::install_engine_shutdown(kanata_arc.clone())?;
         #[cfg(all(unix, feature = "vimputer_control"))]
-        control::serve_inherited(inherited, kanata_arc.clone(), tx.clone())?;
+        let _first_install = control::serve_inherited(inherited, kanata_arc.clone(), tx.clone())?;
+        #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
+        if cli.staged_dir_fd.is_some() {
+            _first_install.recv().map_err(|_| {
+                anyhow::anyhow!("service disconnected before installing the first build")
+            })?;
+        }
 
         let (server, ntx, nrx) = if let Some(address) = {
             #[cfg(feature = "tcp_server")]

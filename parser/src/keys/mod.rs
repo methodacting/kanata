@@ -123,6 +123,11 @@ pub fn replace_custom_str_oscode_mapping(mapping: &HashMap<String, OsCode>) {
     local_mapping.shrink_to_fit();
 }
 
+#[cfg(feature = "vimputer_control")]
+pub fn custom_str_oscode_mapping_snapshot() -> HashMap<String, OsCode> {
+    CUSTOM_STRS_TO_OSCODES.lock().clone()
+}
+
 /// Clears the stateful custom `String` to `OsCode` mapping in this module, restoring only the
 /// default mappings. Defaults are restored under the same lock as the clear so that concurrent
 /// `str_to_oscode` callers never observe a window in which the default mappings are absent.

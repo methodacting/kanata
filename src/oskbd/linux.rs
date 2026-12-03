@@ -410,6 +410,8 @@ pub struct KbdOut {
     accumulated_scroll: u16,
     accumulated_hscroll: u16,
     raw_buf: Vec<InputEvent>,
+    #[cfg(feature = "vimputer_control")]
+    pressed_outputs: std::collections::BTreeSet<u16>,
     pub unicode_termination: Cell<UnicodeTermination>,
     pub unicode_u_code: Cell<OsCode>,
 }
@@ -474,6 +476,8 @@ impl KbdOut {
             accumulated_scroll: 0,
             accumulated_hscroll: 0,
             raw_buf: vec![],
+            #[cfg(feature = "vimputer_control")]
+            pressed_outputs: Default::default(),
 
             // historically was the only option, so make Enter the default
             unicode_termination: Cell::new(UnicodeTermination::Enter),
@@ -503,8 +507,7 @@ impl KbdOut {
             //     this correctly.
             //
             // With this knowledge, seems fine to not bother checking.
-            self.device.emit(&self.raw_buf)?;
-            self.raw_buf.clear();
+            self.flush_raw()?;
         } else {
             self.raw_buf.push(event);
         }
@@ -512,35 +515,74 @@ impl KbdOut {
     }
 
     pub fn write(&mut self, event: InputEvent) -> Result<(), io::Error> {
-        if !self.raw_buf.is_empty() {
-            self.device.emit(&self.raw_buf)?;
-            self.raw_buf.clear();
-        }
-        self.device.emit(&[event])?;
-        Ok(())
+        self.write_many(&[event])
     }
 
     pub fn write_many(&mut self, events: &[InputEvent]) -> Result<(), io::Error> {
         if !self.raw_buf.is_empty() {
-            self.device.emit(&self.raw_buf)?;
-            self.raw_buf.clear();
+            self.flush_raw()?;
         }
-        self.device.emit(events)?;
+        self.emit(events)
+    }
+
+    fn flush_raw(&mut self) -> Result<(), io::Error> {
+        self.device.emit(&self.raw_buf)?;
+        #[cfg(feature = "vimputer_control")]
+        Self::track_outputs(&mut self.pressed_outputs, &self.raw_buf);
+        self.raw_buf.clear();
         Ok(())
+    }
+
+    fn emit(&mut self, events: &[InputEvent]) -> Result<(), io::Error> {
+        self.device.emit(events)?;
+        #[cfg(feature = "vimputer_control")]
+        Self::track_outputs(&mut self.pressed_outputs, events);
+        Ok(())
+    }
+
+    #[cfg(feature = "vimputer_control")]
+    fn track_outputs(pressed: &mut std::collections::BTreeSet<u16>, events: &[InputEvent]) {
+        for event in events {
+            match event.destructure() {
+                evdev::EventSummary::Key(_, key, 0) => {
+                    pressed.remove(&key.0);
+                }
+                evdev::EventSummary::Key(_, key, 1) => {
+                    pressed.insert(key.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "vimputer_control")]
+    pub(crate) fn release_control_output(&mut self, reason: &str) {
+        if !self.raw_buf.is_empty()
+            && let Err(error) = self.flush_raw()
+        {
+            self.raw_buf.clear();
+            log::warn!("passthrough flush failed during {reason}: {error}");
+        }
+        for code in self.pressed_outputs.iter().copied().collect::<Vec<_>>() {
+            let release = InputEvent::new(EventType::KEY.0, code, KeyValue::Release as i32);
+            if let Err(error) = self.emit(&[release]) {
+                log::warn!("output release failed during {reason}: {error}");
+            }
+        }
+        self.accumulated_scroll = 0;
+        self.accumulated_hscroll = 0;
     }
 
     pub fn write_key(&mut self, key: OsCode, value: KeyValue) -> Result<(), io::Error> {
         let key_ev = KeyEvent::new(key, value);
         let input_ev = key_ev.into();
         log::debug!("send to uinput: {:?}", input_ev);
-        self.device.emit(&[input_ev])?;
-        Ok(())
+        self.emit(&[input_ev])
     }
 
     pub fn write_code(&mut self, code: u32, value: KeyValue) -> Result<(), io::Error> {
         let event = InputEvent::new(EventType::KEY.0, code as u16, value as i32);
-        self.device.emit(&[event])?;
-        Ok(())
+        self.emit(&[event])
     }
 
     pub fn press_key(&mut self, key: OsCode) -> Result<(), io::Error> {

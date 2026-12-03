@@ -19,7 +19,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -36,6 +36,8 @@ enum Request {
         id: u64,
         path: PathBuf,
         build_id: String,
+        generation: u64,
+        hold: Vec<String>,
     },
     Park {
         id: u64,
@@ -44,6 +46,8 @@ enum Request {
         id: u64,
         path: PathBuf,
         build_id: String,
+        generation: u64,
+        hold: Vec<String>,
     },
     Status {
         id: u64,
@@ -78,6 +82,7 @@ pub(crate) enum Status {
     Running {
         pid: u32,
         build_id: String,
+        generation: Option<u64>,
         active_layer: String,
     },
     #[cfg(target_os = "macos")]
@@ -94,11 +99,26 @@ pub(crate) enum EngineExit {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ServerFrame {
-    Ok { id: u64, status: Status },
-    Error { id: Option<u64>, error: String },
-    MessagePush { message: Value },
-    LayerChange { active_layer: String },
-    EngineExited { status: EngineExit },
+    Ok {
+        id: u64,
+        status: Status,
+    },
+    Error {
+        id: Option<u64>,
+        error: String,
+    },
+    MessagePush {
+        generation: Option<u64>,
+        message: Value,
+    },
+    LayerChange {
+        generation: Option<u64>,
+        active_layer: String,
+    },
+    EngineExited {
+        generation: Option<u64>,
+        status: EngineExit,
+    },
 }
 
 fn invalid_request(line: &[u8]) -> ServerFrame {
@@ -134,18 +154,22 @@ struct Client {
 }
 
 impl Client {
-    fn send(&self, message: ServerFrame) {
+    fn send(&self, message: ServerFrame) -> bool {
         if self.messages.try_send(message).is_err() {
             // Never block the input loop on a slow client or silently skip events.
             let _ = self.socket.shutdown(Shutdown::Both);
+            return false;
         }
+        true
     }
 }
 
 pub(crate) struct Control {
     pub(crate) stage: Stage,
     pub(crate) build_id: String,
+    pub(crate) generation: Option<u64>,
     client: Option<Client>,
+    install_events: Option<Vec<ServerFrame>>,
 }
 
 impl Control {
@@ -153,7 +177,9 @@ impl Control {
         Self {
             stage,
             build_id,
+            generation: None,
             client: None,
+            install_events: None,
         }
     }
 
@@ -161,14 +187,29 @@ impl Control {
         Status::Running {
             pid: std::process::id(),
             build_id: self.build_id.clone(),
+            generation: self.generation,
             active_layer,
         }
     }
 
-    pub(crate) fn emit(&self, message: ServerFrame) {
-        if let Some(client) = &self.client {
+    pub(crate) fn emit(&mut self, message: ServerFrame) {
+        if let Some(events) = &mut self.install_events {
+            events.push(message);
+        } else if let Some(client) = &self.client {
             client.send(message);
         }
+    }
+
+    pub(crate) fn begin_install(&mut self, build_id: String, generation: u64) {
+        self.build_id = build_id;
+        self.generation = Some(generation);
+        self.install_events = Some(Vec::new());
+    }
+
+    fn send_reply(&mut self, reply: ServerFrame) -> bool {
+        let events = self.install_events.take();
+        let client = self.client.as_ref().expect("control client");
+        client.send(reply) && events.into_iter().flatten().all(|event| client.send(event))
     }
 }
 
@@ -222,15 +263,6 @@ fn close_on_exec(fd: RawFd) -> Result<()> {
     Ok(())
 }
 
-/// Start a session on a delegated socketpair endpoint.
-pub fn serve_inherited(
-    socket: UnixStream,
-    kanata: Arc<Mutex<Kanata>>,
-    wakeup: SyncSender<KeyEvent>,
-) -> Result<()> {
-    start_session(socket, kanata, wakeup)
-}
-
 /// Release synthesized outputs on SIGTERM without interrupting DriverKit's input pipe.
 #[cfg(target_os = "macos")]
 pub fn install_engine_shutdown(engine: Arc<Mutex<Kanata>>) -> Result<()> {
@@ -244,7 +276,7 @@ pub fn install_engine_shutdown(engine: Arc<Mutex<Kanata>>) -> Result<()> {
             #[cfg(not(any(feature = "simulated_output", feature = "passthru_ahk")))]
             {
                 let mut engine = engine;
-                engine.kbd_out.release_shutdown_output();
+                engine.kbd_out.release_control_output("shutdown");
                 // DriverKit enqueues reports on its dispatcher. Give it time to send
                 // the releases before the process closes its connection.
                 std::thread::sleep(Duration::from_millis(100));
@@ -261,16 +293,19 @@ pub fn install_engine_shutdown(engine: Arc<Mutex<Kanata>>) -> Result<()> {
     Ok(())
 }
 
-fn start_session(
+/// Start a session on a delegated socketpair endpoint.
+/// The receiver signals when the first successful install reply has been queued.
+pub fn serve_inherited(
     mut socket: UnixStream,
     kanata: Arc<Mutex<Kanata>>,
     wakeup: SyncSender<KeyEvent>,
-) -> Result<()> {
+) -> Result<Receiver<()>> {
     let (messages, outgoing) = sync_channel(MAX_PENDING_MESSAGES);
+    let (installed, first_install) = sync_channel(1);
     let mut reader = BufReader::new(socket.try_clone()?);
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let client = Client {
-        messages: messages.clone(),
+        messages,
         socket: socket.try_clone()?,
     };
 
@@ -295,14 +330,31 @@ fn start_session(
         let _ = socket.shutdown(Shutdown::Both);
     });
     std::thread::spawn(move || {
+        let mut installed = Some(installed);
         let mut line = Vec::new();
         while let Ok(true) = read_frame(&mut reader, &mut line, MAX_REQUEST_BYTES as u64) {
-            let response = match serde_json::from_slice::<Request>(&line) {
-                Ok(request) => dispatch(&kanata, &wakeup, request),
+            let request = serde_json::from_slice::<Request>(&line);
+            let install = matches!(&request, Ok(Request::Install { .. }));
+            let mut engine = kanata.lock();
+            let reply = match request {
+                Ok(request) => dispatch(&mut engine, request),
                 Err(_) => invalid_request(&line),
             };
-            if messages.try_send(response).is_err() {
+            let wake = install && matches!(reply, ServerFrame::Ok { .. });
+            let sent = engine
+                .control
+                .as_mut()
+                .expect("control runtime")
+                .send_reply(reply);
+            drop(engine);
+            if wake {
+                let _ = wakeup.try_send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp));
+            }
+            if !sent {
                 break;
+            }
+            if wake && let Some(installed) = installed.take() {
+                let _ = installed.try_send(());
             }
         }
         let _ = reader.get_ref().shutdown(Shutdown::Both);
@@ -313,20 +365,21 @@ fn start_session(
             .expect("control runtime")
             .client = None;
     });
-    Ok(())
+    Ok(first_install)
 }
 
-fn dispatch(
-    kanata: &Mutex<Kanata>,
-    wakeup: &SyncSender<KeyEvent>,
-    request: Request,
-) -> ServerFrame {
-    let mutating = !matches!(request, Request::Status { .. });
+fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
     let (id, result) = match request {
-        Request::Install { id, path, build_id } => {
-            let result = kanata.lock().install_control_build(&path, build_id);
-            (id, result)
-        }
+        Request::Install {
+            id,
+            path,
+            build_id,
+            generation,
+            hold,
+        } => (
+            id,
+            engine.install_control_build(&path, build_id, generation, &hold),
+        ),
         Request::Park { .. } | Request::Resume { .. } => {
             return ServerFrame::Error {
                 id: Some(request.id()),
@@ -342,11 +395,6 @@ fn dispatch(
         };
     }
 
-    if mutating {
-        // Wake a processing loop that is blocked waiting for input.
-        let _ = wakeup.try_send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp));
-    }
-    let engine = kanata.lock();
     ServerFrame::Ok {
         id,
         status: engine.control_status(),

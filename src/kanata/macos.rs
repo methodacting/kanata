@@ -189,10 +189,11 @@ impl Kanata {
                     continue;
                 }
 
+                // Classify passthrough with the same lock that installs layouts.
+                let mut engine = kanata.lock();
                 if !MAPPED_KEYS.lock().contains(&key_event.code) {
                     log::debug!("{key_event:?} is not mapped");
-                    let mut kanata = kanata.lock();
-                    match kanata.kbd_out.write(event) {
+                    match engine.kbd_out.write(event) {
                         Ok(()) => continue,
                         Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
                             log::warn!(
@@ -220,6 +221,7 @@ impl Kanata {
                     }
                     _ => {}
                 }
+                drop(engine);
                 if let Err(std::sync::mpsc::TrySendError::Full(ke)) = tx.try_send(key_event) {
                     log::warn!("channel full, blocking until processing thread drains");
                     if let Err(e) = tx.send(ke) {

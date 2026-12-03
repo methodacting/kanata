@@ -45,6 +45,8 @@ impl Kanata {
             log::trace!("event count: {}\nevents:\n{events:?}", events.len());
 
             for in_event in events.iter().copied() {
+                // Classify passthrough with the same lock that installs layouts.
+                let mut engine = kanata.lock();
                 if let Some(ms_mvmt_key) = *mouse_movement_key.lock()
                     && let EventSummary::RelativeAxis(_, _, _) = in_event.destructure()
                 {
@@ -58,9 +60,8 @@ impl Kanata {
                     Ok(ev) => ev,
                     _ => {
                         // Pass-through non-key and non-scroll events
-                        let mut kanata = kanata.lock();
                         #[cfg(not(feature = "simulated_output"))]
-                        kanata
+                        engine
                             .kbd_out
                             .write_raw(in_event)
                             .map_err(|e| anyhow!("failed write: {}", e))?;
@@ -76,7 +77,7 @@ impl Kanata {
 
                 if key_event.value == KeyValue::Tap {
                     // Scroll event for sure. Only scroll events produce Tap.
-                    if !handle_scroll(&kanata, in_event, key_event.code, &events)? {
+                    if !handle_scroll(&mut engine, in_event, key_event.code, &events)? {
                         continue;
                     }
                 }
@@ -95,9 +96,8 @@ impl Kanata {
                 // Check if this keycode is mapped in the configuration.
                 // If it hasn't been mapped, send it immediately.
                 if !MAPPED_KEYS.lock().contains(&key_event.code) {
-                    let mut kanata = kanata.lock();
                     #[cfg(not(feature = "simulated_output"))]
-                    kanata
+                    engine
                         .kbd_out
                         .write_raw(in_event)
                         .map_err(|e| anyhow!("failed write: {}", e))?;
@@ -151,7 +151,7 @@ impl Kanata {
 /// Returns true if the scroll event should be sent to the processing loop, otherwise returns
 /// false.
 fn handle_scroll(
-    kanata: &Mutex<Kanata>,
+    kanata: &mut Kanata,
     in_event: InputEvent,
     code: OsCode,
     all_events: &[InputEvent],
@@ -175,7 +175,6 @@ fn handle_scroll(
                     // However, if this is a normal scroll event, it may be sent alongside a hi-res
                     // scroll event. In this scenario, the hi-res event should be used to call
                     // scroll, and not the normal event. Otherwise, too much scrolling will happen.
-                    let mut kanata = kanata.lock();
                     if !all_events.iter().any(|ev| {
                         matches!(
                             ev.destructure(),
@@ -198,7 +197,6 @@ fn handle_scroll(
                     if !MAPPED_KEYS.lock().contains(&code) {
                         // Passthrough if the scroll wheel event is not mapped
                         // in the configuration.
-                        let mut kanata = kanata.lock();
                         kanata
                             .kbd_out
                             .scroll(direction, scroll_distance)

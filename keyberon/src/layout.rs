@@ -1865,11 +1865,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
     }
     /// Register a key event.
     pub fn event(&mut self, event: Event) {
-        if let Event::Press(x, y) = event {
-            self.historical_inputs.push_front((x, y));
-            self.historical_inputs_sans_holds_or_timeouts
-                .push_front((x, y));
-        }
+        self.record_press_history(event);
         if let Some(overflow) = if let Some(ch) = self.chords_v2.as_mut() {
             ch.push_back_chv2(event.into())
         } else {
@@ -1885,16 +1881,28 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
     /// Put a key event at the front instead of back.
     /// These events will not participate in chordsv2.
     pub fn event_to_front(&mut self, event: Event) {
-        if let Event::Press(x, y) = event {
-            self.historical_inputs.push_front((x, y));
-            self.historical_inputs_sans_holds_or_timeouts
-                .push_front((x, y));
-        }
+        self.record_press_history(event);
         if let Some(overflow) = self.queue.push_front(event.into()) {
             for i in -1..(EXTRA_WAITING_LEN as i8) {
                 self.waiting_into_hold(i);
             }
             self.dequeue(overflow);
+        }
+    }
+
+    /// Apply a press immediately when initializing a replacement layout.
+    /// Other inputs and timers stay queued until the initial presses are applied.
+    pub fn press_initial_key(&mut self, row: u8, column: u16) -> CustomEvent<'a, T> {
+        let event = Event::Press(row, column);
+        self.record_press_history(event);
+        self.dequeue(event.into())
+    }
+
+    fn record_press_history(&mut self, event: Event) {
+        if let Event::Press(x, y) = event {
+            self.historical_inputs.push_front((x, y));
+            self.historical_inputs_sans_holds_or_timeouts
+                .push_front((x, y));
         }
     }
 

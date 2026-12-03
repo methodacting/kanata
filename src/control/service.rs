@@ -108,6 +108,7 @@ struct Engine {
     child: Child,
     channel: Connection,
     next_id: u64,
+    generation: Option<u64>,
 }
 
 impl Engine {
@@ -140,6 +141,7 @@ impl Engine {
             child,
             channel,
             next_id: 0,
+            generation: None,
         })
     }
 
@@ -188,6 +190,9 @@ impl Engine {
             match self.channel.incoming.recv_timeout(POLL_INTERVAL) {
                 Ok(line) => match serde_json::from_slice::<ServerFrame>(&line)? {
                     ServerFrame::Ok { id: reply, status } if reply == id => {
+                        if let Status::Running { generation, .. } = &status {
+                            self.generation = *generation;
+                        }
                         return Ok(ServerFrame::Ok {
                             id: client_id,
                             status,
@@ -237,8 +242,9 @@ fn relay_event(client: &mut Option<Connection>, frame: ServerFrame) {
     }
 }
 
-fn exited(status: ExitStatus) -> ServerFrame {
+fn exited(status: ExitStatus, generation: Option<u64>) -> ServerFrame {
     ServerFrame::EngineExited {
+        generation,
         status: match status.code() {
             Some(code) => EngineExit::Code(code),
             None => EngineExit::Signal(status.signal().expect("Unix exit status")),
@@ -287,8 +293,9 @@ fn serve(
                 // Report exit after relaying those final events.
                 Err(TryRecvError::Disconnected) => {
                     if let Some(status) = running.child.try_wait()? {
+                        let exit = exited(status, running.generation);
                         engine = None;
-                        send_client(&mut client, &exited(status));
+                        send_client(&mut client, &exit);
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -353,17 +360,33 @@ fn dispatch(
             }
             Ok(parked())
         }
-        Request::Resume { path, build_id, .. } => {
+        Request::Resume {
+            path,
+            build_id,
+            generation,
+            hold,
+            ..
+        } => {
             ensure!(!build_id.is_empty(), "build_id must not be empty");
             let starting = engine.is_none();
             if starting {
                 *engine = Some(Engine::spawn(stage, &path, command)?);
             }
             let running = engine.as_mut().expect("engine started");
-            let reply = running.request(Request::Install { id, path, build_id }, client, stopping);
+            let reply = running.request(
+                Request::Install {
+                    id,
+                    path,
+                    build_id,
+                    generation,
+                    hold,
+                },
+                client,
+                stopping,
+            );
             if starting && !matches!(reply, Ok(ServerFrame::Ok { .. })) {
                 if let Some(status) = running.child.try_wait()? {
-                    send_client(client, &exited(status));
+                    send_client(client, &exited(status, running.generation));
                 }
                 running.stop()?;
                 *engine = None;

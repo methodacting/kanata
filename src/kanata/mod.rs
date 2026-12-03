@@ -2,6 +2,8 @@
 
 #[cfg(all(target_os = "windows", feature = "gui"))]
 use crate::gui::win::*;
+#[cfg(all(unix, feature = "vimputer_control"))]
+use anyhow::Context;
 use anyhow::{Result, bail};
 use kanata_parser::sequences::*;
 use log::{error, info};
@@ -488,7 +490,7 @@ impl Kanata {
             );
         }
 
-        update_kbd_out(&cfg.options, &kbd_out)?;
+        update_kbd_out(&cfg.options, &kbd_out);
 
         #[cfg(target_os = "windows")]
         set_win_altgr_behaviour(cfg.options.windows_opts.windows_altgr);
@@ -650,25 +652,117 @@ impl Kanata {
         &mut self,
         path: &std::path::Path,
         build_id: String,
+        generation: u64,
+        hold: &[String],
     ) -> Result<()> {
         anyhow::ensure!(!build_id.is_empty(), "build_id must not be empty");
-        let control = self.control.as_ref().expect("control runtime");
-        let cfg = control.stage.load(path)?;
+        // Parsing updates the process-wide key naming table. Keep the live
+        // mapping if parsing or validation rejects the candidate.
+        let old_mapping = kanata_parser::keys::custom_str_oscode_mapping_snapshot();
+        let candidate = (|| -> Result<_> {
+            let control = self.control.as_ref().expect("control runtime");
+            let cfg = control.stage.load(path)?;
+            let mut seen = HashSet::default();
+            let mut held_keys = Vec::new();
+            for name in hold {
+                let col = *cfg
+                    .fake_keys
+                    .get(name)
+                    .with_context(|| format!("unknown virtual key {name:?} in hold"))?
+                    as u16;
+                if seen.insert(col) {
+                    held_keys.push(col);
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::set_repeat_rate(cfg.options.linux_opts.linux_x11_repeat_delay_rate)?;
+            Ok((cfg, held_keys))
+        })();
+        let (cfg, held_keys) = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                kanata_parser::keys::replace_custom_str_oscode_mapping(&old_mapping);
+                return Err(error);
+            }
+        };
         let previous = self.layer_info[self.layout.b().current_layer()]
             .name
             .clone();
-        self.apply_config(cfg, &None)?;
-        let layer = self.layer_info[self.layout.b().current_layer()]
-            .name
-            .clone();
+        self.clear_control_transients();
+        self.replace_config(cfg);
+        self.control
+            .as_mut()
+            .expect("control runtime")
+            .begin_install(build_id, generation);
+
+        for col in held_keys {
+            if let Err(error) = self.handle_keystate_changes(&None, Some(col)) {
+                log::warn!("output error applying install hold: {error:#}");
+            }
+            self.prev_keys.clear();
+            self.prev_keys.append(&mut self.cur_keys);
+        }
+        if let Err(error) = self.reconfigure_gamepad() {
+            log::warn!("output error reconfiguring controller during install: {error:#}");
+        }
+        self.last_tick = web_time::Instant::now();
+        let current_layer = self.layout.b().current_layer();
+        let layer = self.layer_info[current_layer].name.clone();
+        self.prev_layer = current_layer;
         let control = self.control.as_mut().expect("control runtime");
-        control.build_id = build_id;
         if layer != previous {
             control.emit(crate::control::ServerFrame::LayerChange {
+                generation: control.generation,
                 active_layer: layer,
             });
         }
         Ok(())
+    }
+
+    #[cfg(all(unix, feature = "vimputer_control"))]
+    fn clear_control_transients(&mut self) {
+        #[cfg(all(
+            any(target_os = "macos", target_os = "linux", target_os = "android"),
+            not(any(feature = "simulated_output", feature = "passthru_ahk"))
+        ))]
+        self.kbd_out.release_control_output("install");
+        #[cfg(not(all(
+            any(target_os = "macos", target_os = "linux", target_os = "android"),
+            not(any(feature = "simulated_output", feature = "passthru_ahk"))
+        )))]
+        for &key in &self.prev_keys {
+            if let Err(error) = release_key(&mut self.kbd_out, key.into()) {
+                log::warn!("output release failed during install: {error:#}");
+            }
+        }
+        self.prev_keys.clear();
+        self.cur_keys.clear();
+        self.vkeys_pending_release.clear();
+        self.vkeys_to_release.clear();
+        self.waiting_for_idle.clear();
+        self.waiting_for_physical_idle.clear();
+        self.ticks_since_idle = 0;
+        self.ticks_since_physical_idle = 0;
+        self.scroll_state = None;
+        self.hscroll_state = None;
+        self.move_mouse_state_vertical = None;
+        self.move_mouse_state_horizontal = None;
+        self.move_mouse_speed_modifiers.clear();
+        self.mousewheel_speed_modifiers.clear();
+        self.movemouse_buffer = None;
+        self.dynamic_macro_replay_state = None;
+        self.dynamic_macro_record_state = None;
+        self.macro_on_press_cancel_duration = 0;
+        self.sequence_state = SequenceState::new();
+        self.override_states = OverrideStates::new();
+        self.caps_word = None;
+        self.live_reload_requested = false;
+        self.unmodded_keys.clear();
+        self.unmodded_mods = UnmodMods::empty();
+        self.unshifted_keys.clear();
+        self.suppressed_keys.clear();
+        self.last_pressed_key = KeyCode::No;
+        self.time_remainder = 0;
     }
 
     #[cfg(all(unix, feature = "vimputer_control"))]
@@ -893,7 +987,18 @@ impl Kanata {
     }
 
     fn apply_config(&mut self, cfg: Cfg, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
-        update_kbd_out(&cfg.options, &self.kbd_out)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let repeat_rate = cfg.options.linux_opts.linux_x11_repeat_delay_rate;
+        self.replace_config(cfg);
+        self.reconfigure_gamepad()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Self::set_repeat_rate(repeat_rate)?;
+        self.report_reload(_tx);
+        Ok(())
+    }
+
+    fn replace_config(&mut self, cfg: Cfg) {
+        update_kbd_out(&cfg.options, &self.kbd_out);
         #[cfg(target_os = "windows")]
         set_win_altgr_behaviour(cfg.options.windows_opts.windows_altgr);
         self.sequence_backtrack_modcancel = cfg.options.sequence_backtrack_modcancel;
@@ -952,54 +1057,6 @@ impl Kanata {
         // releases this produces are gated against the new mapping rather than
         // the old one.
         self.gamepad_config = cfg.gamepad;
-        {
-            // Whatever the new declaration is, the pointer starts from rest:
-            // a fraction of a pixel left over from the old projection has no
-            // meaning under the new one.
-            self.gamepad_accumulator.reset();
-            self.gamepad_moving = false;
-            self.gamepad_debounce_pending = false;
-            let edges = &mut self.gamepad_triggered_edges;
-            edges.clear();
-            match (&mut self.gamepad, self.gamepad_config) {
-                (Some(gamepad), config) => gamepad.reconfigure(config.unwrap_or_default(), edges),
-                // Adding controller input to a running instance needs the
-                // channel that only startup has, so it takes a restart.
-                (None, Some(_)) => log::warn!(
-                    "controller input was added by this reload, but its backend starts \
-                     at launch. Restart kanata to pick up the controller."
-                ),
-                (None, None) => {}
-            }
-            self.apply_gamepad_edges()?;
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        Kanata::set_repeat_rate(cfg.options.linux_opts.linux_x11_repeat_delay_rate)?;
-        // The macOS mouse-tap reload hook is invoked further down, *after* the
-        // `mouse_movement_key` mutate, so its install gate sees fresh state
-        // for both `MAPPED_KEYS` and `mouse_movement_key`.
-        log::info!("Live reload successful");
-        #[cfg(feature = "tcp_server")]
-        if let Some(tx) = _tx {
-            match tx.try_send(ServerMessage::ConfigFileReload {
-                new: self.cfg_paths[self.cur_cfg_idx]
-                    .to_str()
-                    .unwrap()
-                    .to_string(),
-            }) {
-                Ok(_) => {}
-                Err(error) => {
-                    log::error!(
-                        "could not send ConfigFileReload event notification: {}",
-                        error
-                    );
-                }
-            }
-        }
-
-        let cur_layer = self.layout.bm().current_layer();
-        self.prev_layer = cur_layer;
-        self.print_layer(cur_layer);
         self.macro_on_press_cancel_duration = 0;
 
         #[cfg(any(
@@ -1038,6 +1095,48 @@ impl Kanata {
         }
 
         PRESSED_KEYS.lock().clear();
+    }
+
+    fn reconfigure_gamepad(&mut self) -> Result<()> {
+        // Fractional movement from the old projection has no meaning under
+        // the new one. Start the pointer from rest.
+        self.gamepad_accumulator.reset();
+        self.gamepad_moving = false;
+        self.gamepad_debounce_pending = false;
+        let edges = &mut self.gamepad_triggered_edges;
+        edges.clear();
+        match (&mut self.gamepad, self.gamepad_config) {
+            (Some(gamepad), config) => gamepad.reconfigure(config.unwrap_or_default(), edges),
+            // Adding controller input requires the channel created at startup.
+            (None, Some(_)) => log::warn!(
+                "controller input was added by this reload, but its backend starts \
+                 at launch. Restart kanata to pick up the controller."
+            ),
+            (None, None) => {}
+        }
+        self.apply_gamepad_edges()
+    }
+
+    fn report_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) {
+        log::info!("Live reload successful");
+        #[cfg(feature = "tcp_server")]
+        if let Some(tx) = _tx {
+            match tx.try_send(ServerMessage::ConfigFileReload {
+                new: self.cfg_paths[self.cur_cfg_idx]
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            }) {
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!("could not send ConfigFileReload event notification: {error}");
+                }
+            }
+        }
+
+        let cur_layer = self.layout.bm().current_layer();
+        self.prev_layer = cur_layer;
+        self.print_layer(cur_layer);
 
         #[cfg(feature = "tcp_server")]
         if let Some(tx) = _tx {
@@ -1056,8 +1155,6 @@ impl Kanata {
         {
             self.last_reload_ok = true;
         }
-
-        Ok(())
     }
 
     /// Update keyberon layout state for press/release, handle repeat separately
@@ -1227,7 +1324,7 @@ impl Kanata {
         // Runs before handle_keystate_changes, which releases the first queued virtual key
         // itself, so that only one release is forwarded per tick.
         self.tick_queued_vkey_releases();
-        self.live_reload_requested |= self.handle_keystate_changes(_tx)?;
+        self.live_reload_requested |= self.handle_keystate_changes(_tx, None)?;
         self.handle_scrolling()?;
         self.handle_move_mouse()?;
         self.handle_gamepad_edges()?;
@@ -1532,9 +1629,16 @@ impl Kanata {
     /// Updates self.cur_keys.
     ///
     /// Returns whether live reload was requested.
-    fn handle_keystate_changes(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<bool> {
+    fn handle_keystate_changes(
+        &mut self,
+        _tx: &Option<Sender<ServerMessage>>,
+        initial_virtual_key: Option<u16>,
+    ) -> Result<bool> {
         let layout = self.layout.bm();
-        let custom_event = layout.tick();
+        let custom_event = match initial_virtual_key {
+            Some(column) => layout.press_initial_key(FAKE_KEY_ROW, column),
+            None => layout.tick(),
+        };
 
         #[cfg(feature = "tcp_server")]
         if self.danger_tcp_allow_keylogging {
@@ -2059,12 +2163,13 @@ impl Kanata {
                     CustomAction::PushMessage(_message) => {
                         log::debug!("Action push-msg");
                         #[cfg(all(unix, feature = "vimputer_control"))]
-                        let control = self.control.as_ref();
+                        let control = self.control.as_mut();
                         #[cfg(not(all(unix, feature = "vimputer_control")))]
                         let control = None::<()>;
                         match control {
                             #[cfg(all(unix, feature = "vimputer_control"))]
                             Some(control) => control.emit(crate::control::ServerFrame::MessagePush {
+                                generation: control.generation,
                                 message: simple_sexpr_to_json_array(_message),
                             }),
                             _ => {
@@ -2425,7 +2530,9 @@ impl Kanata {
             CustomEvent::NoEvent => {}
         };
 
-        self.check_handle_layer_change(_tx);
+        if initial_virtual_key.is_none() {
+            self.check_handle_layer_change(_tx);
+        }
         self.check_release_non_physical_shift()?;
         Ok(live_reload_requested)
     }
@@ -2554,8 +2661,9 @@ impl Kanata {
             self.print_layer(cur_layer);
 
             #[cfg(all(unix, feature = "vimputer_control"))]
-            if let Some(control) = &self.control {
+            if let Some(control) = &mut self.control {
                 control.emit(crate::control::ServerFrame::LayerChange {
+                    generation: control.generation,
                     active_layer: new.clone(),
                 });
             }
@@ -3313,7 +3421,7 @@ fn check_for_exit(_event: &KeyEvent) {
     }
 }
 
-fn update_kbd_out(_cfg: &CfgOptions, _kbd_out: &KbdOut) -> Result<()> {
+fn update_kbd_out(_cfg: &CfgOptions, _kbd_out: &KbdOut) {
     #[cfg(all(
         not(feature = "simulated_output"),
         any(target_os = "linux", target_os = "android")
@@ -3322,7 +3430,6 @@ fn update_kbd_out(_cfg: &CfgOptions, _kbd_out: &KbdOut) -> Result<()> {
         _kbd_out.update_unicode_termination(_cfg.linux_opts.linux_unicode_termination);
         _kbd_out.update_unicode_u_code(_cfg.linux_opts.linux_unicode_u_code);
     }
-    Ok(())
 }
 
 pub fn handle_fakekey_action<'a, const C: usize, const R: usize, T>(

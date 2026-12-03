@@ -9,6 +9,7 @@ use kanata_state_machine::{Kanata, OsCode, ValidatedArgs, control};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::IntoRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,7 +39,7 @@ fn run_fixture_child() -> ! {
     let stopping = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(libc::SIGTERM, stopping.clone()).unwrap();
     Kanata::start_processing_loop(engine.clone(), input, None, true);
-    control::serve_inherited(socket, engine, keys.clone()).unwrap();
+    let _ = control::serve_inherited(socket, engine, keys.clone()).unwrap();
 
     let press = root.join(format!("press-{}", std::process::id()));
     while !stopping.load(Ordering::Relaxed) {
@@ -191,7 +192,7 @@ fn restricted_control_stream() {
         let (mut refused, _) = connect(&reject_path);
         let _ = writeln!(
             refused,
-            r#"{{"id":1,"verb":"resume","path":"next.kbd","build_id":"intruder"}}"#
+            r#"{{"id":1,"verb":"resume","path":"next.kbd","build_id":"intruder","generation":1,"hold":[]}}"#
         );
         match refused.read(&mut [0]) {
             Ok(0) => {}
@@ -210,7 +211,7 @@ fn restricted_control_stream() {
     );
     send(
         &mut writer,
-        json!({"id":2,"verb":"resume","path":"next.kbd","build_id":"published"}),
+        json!({"id":2,"verb":"resume","path":"next.kbd","build_id":"published","generation":7,"hold":[]}),
     );
     let first = response(&mut reader, 2);
     assert_eq!(first["status"]["build_id"], "published");
@@ -218,11 +219,11 @@ fn restricted_control_stream() {
     std::fs::write(stage.join(format!("press-{first_pid}")), "").unwrap();
     assert_eq!(
         receive(&mut reader),
-        json!({"type":"message_push","message":["token",["nested","value"]]})
+        json!({"type":"message_push","generation":7,"message":["token",["nested","value"]]})
     );
     assert_eq!(
         receive(&mut reader),
-        json!({"type":"layer_change","active_layer":"other"})
+        json!({"type":"layer_change","generation":7,"active_layer":"other"})
     );
 
     for (id, path) in [
@@ -233,7 +234,7 @@ fn restricted_control_stream() {
     ] {
         send(
             &mut writer,
-            json!({"id":id,"verb":"install","path":path,"build_id":"invalid"}),
+            json!({"id":id,"verb":"install","path":path,"build_id":"invalid","generation":8,"hold":[]}),
         );
         let reply = response(&mut reader, id);
         assert_eq!(reply["type"], "error");
@@ -252,7 +253,7 @@ fn restricted_control_stream() {
 
     send(
         &mut writer,
-        json!({"id":9,"verb":"resume","path":"next.kbd","build_id":"published"}),
+        json!({"id":9,"verb":"resume","path":"next.kbd","build_id":"published","generation":7,"hold":[]}),
     );
     let second = response(&mut reader, 9);
     let second_pid = second["status"]["pid"].as_i64().unwrap() as i32;
@@ -281,7 +282,7 @@ fn restricted_control_stream() {
     assert_eq!(unsafe { libc::kill(second_pid, libc::SIGKILL) }, 0);
     assert_eq!(
         receive(&mut reader),
-        json!({"type":"engine_exited","status":{"signal":libc::SIGKILL}})
+        json!({"type":"engine_exited","generation":7,"status":{"signal":libc::SIGKILL}})
     );
     assert_gone(second_pid);
     send(&mut writer, json!({"id":11,"verb":"status"}));
@@ -289,7 +290,7 @@ fn restricted_control_stream() {
 
     send(
         &mut writer,
-        json!({"id":12,"verb":"resume","path":"next.kbd","build_id":"published"}),
+        json!({"id":12,"verb":"resume","path":"next.kbd","build_id":"published","generation":7,"hold":[]}),
     );
     let last = response(&mut reader, 12);
     let last_pid = last["status"]["pid"].as_i64().unwrap() as i32;
@@ -298,4 +299,130 @@ fn restricted_control_stream() {
     assert_eq!(unsafe { libc::kill(last_pid, libc::SIGSTOP) }, 0);
     drop(service);
     assert_gone(last_pid);
+}
+
+#[test]
+fn atomic_install_keeps_assigned_virtual_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_a = r"
+(defsrc a s)
+(defvirtualkeys assigned nop0 safari nop1)
+(deflayer base
+  (switch ((input virtual assigned)) (push-msg a-assigned) break
+          () (push-msg a-default) break)
+  (on-press press-vkey assigned))
+";
+    let config_b = r"
+(defsrc a s)
+(defvirtualkeys assigned nop0 safari nop1)
+(deflayer base
+  (switch ((and (input virtual assigned) (input virtual safari))) (push-msg b-assigned-safari) break
+          ((input virtual assigned)) (push-msg b-assigned) break
+          () (push-msg b-default) break)
+  (on-press press-vkey assigned))
+";
+    std::fs::write(temp.path().join("a.kbd"), config_a).unwrap();
+    // Give the input producer a chance to observe lock contention while the real
+    // stage is being read and parsed, without adding a hook to the engine.
+    let mut candidate = ";; staged build comment
+"
+    .repeat(64 * 1024);
+    candidate.push_str(config_b);
+    std::fs::write(temp.path().join("b.kbd"), candidate).unwrap();
+    std::fs::write(temp.path().join("broken.kbd"), "(defsrc").unwrap();
+
+    let args = ValidatedArgs {
+        paths: vec!["a.kbd".into()],
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        symlink_path: None,
+        #[cfg(feature = "tcp_server")]
+        tcp_server_address: None,
+        nodelay: true,
+    };
+    let engine = Arc::new(Mutex::new(
+        Kanata::new_controlled(&args, control::Stage::open(temp.path()).unwrap()).unwrap(),
+    ));
+    let (keys, _input) = sync_channel(16);
+    let (mut writer, socket) = UnixStream::pair().unwrap();
+    let socket = unsafe { control::inherited_socket(socket.into_raw_fd()) }.unwrap();
+    let _ = control::serve_inherited(socket, engine.clone(), keys).unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(writer.try_clone().unwrap());
+    let press = |code| {
+        let mut engine = engine.lock();
+        for value in [KeyValue::Press, KeyValue::Release] {
+            engine
+                .handle_input_event(&KeyEvent::new(code, value))
+                .unwrap();
+            engine.tick_ms(4, &None).unwrap();
+        }
+    };
+    let install = |writer: &mut UnixStream, id, path: &str, generation, hold: &[&str]| {
+        send(
+            writer,
+            json!({"id":id,"verb":"install","path":path,"build_id":path,"generation":generation,"hold":hold}),
+        );
+    };
+
+    install(&mut writer, 1, "a.kbd", 7, &[]);
+    assert_eq!(response(&mut reader, 1)["status"]["generation"], 7);
+    press(OsCode::KEY_A);
+    assert_eq!(receive(&mut reader)["message"], json!(["a-default"]));
+    press(OsCode::KEY_S);
+    press(OsCode::KEY_A);
+    assert_eq!(receive(&mut reader)["message"], json!(["a-assigned"]));
+
+    install(&mut writer, 2, "b.kbd", 8, &["assigned", "safari"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.try_lock().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "did not observe the install holding the input lock"
+        );
+        thread::yield_now();
+    }
+    press(OsCode::KEY_A);
+    let first = receive(&mut reader);
+    let second = receive(&mut reader);
+    let event = if first["type"] == "message_push" {
+        &first
+    } else {
+        &second
+    };
+    assert_eq!(
+        *event,
+        json!({"type":"message_push","generation":8,"message":["b-assigned-safari"]}),
+        "the first input behind install must see both restored flags",
+    );
+    assert_eq!(
+        first["status"]["generation"], 8,
+        "install ack precedes events from the new generation"
+    );
+
+    install(&mut writer, 3, "b.kbd", 9, &[]);
+    assert_eq!(response(&mut reader, 3)["status"]["generation"], 9);
+    press(OsCode::KEY_A);
+    assert_eq!(
+        receive(&mut reader),
+        json!({"type":"message_push","generation":9,"message":["b-default"]})
+    );
+
+    install(&mut writer, 4, "a.kbd", 10, &["assigned", "unknown"]);
+    let rejected = response(&mut reader, 4);
+    assert_eq!(rejected["type"], "error");
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown virtual key")
+    );
+    install(&mut writer, 5, "broken.kbd", 11, &[]);
+    assert_eq!(response(&mut reader, 5)["type"], "error");
+    press(OsCode::KEY_A);
+    assert_eq!(
+        receive(&mut reader),
+        json!({"type":"message_push","generation":9,"message":["b-default"]})
+    );
 }

@@ -1512,8 +1512,8 @@ impl KbdOut {
     }
 
     #[cfg(feature = "vimputer_control")]
-    pub(crate) fn release_shutdown_output(&mut self) {
-        self.release_tracked_output_keys("shutdown");
+    pub(crate) fn release_control_output(&mut self, reason: &str) {
+        self.release_tracked_output_keys(reason);
         for (page, code) in std::mem::take(&mut self.shutdown_keys) {
             let event = InputEvent {
                 value: 0,
@@ -1522,14 +1522,14 @@ impl KbdOut {
                 device_hash: 0,
             };
             if let Err(error) = self.write(event) {
-                log::warn!("shutdown HID release failed: {error}");
+                log::warn!("HID release failed during {reason}: {error}");
             }
         }
         for button in [Btn::Left, Btn::Right, Btn::Mid, Btn::Backward, Btn::Forward] {
             if self.button_path[Self::button_index(button)].is_some()
                 && let Err(error) = self.release_btn(button)
             {
-                log::warn!("shutdown button release failed: {error}");
+                log::warn!("button release failed during {reason}: {error}");
             }
         }
     }
