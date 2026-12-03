@@ -9,8 +9,9 @@ use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const ENGINE_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const REPLACED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bind the launchd service. Its child invokes this same executable in engine mode.
 pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
@@ -29,6 +31,7 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
     signal_hook::flag::register(SIGTERM, stopping.clone())?;
     signal_hook::flag::register(SIGINT, stopping.clone())?;
     let executable = std::env::current_exe()?;
+    let replaced = watch_replacement(executable.clone(), stopping.clone())?;
     serve(
         listener,
         |socket| requirement.authorizes(socket),
@@ -36,14 +39,9 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
         |control_fd, stage_fd, root, config| {
             // Report the same next missing grant the console helper will ask
             // for. The launchd process has no UI session of its own.
-            ensure!(
-                crate::oskbd::accessibility_is_trusted(),
-                "accessibility_required"
-            );
-            ensure!(
-                crate::oskbd::input_monitoring_is_granted(),
-                "input_monitoring_required"
-            );
+            let grants = keyboard_grants(&executable)?;
+            ensure!(grants.accessibility, "accessibility_required");
+            ensure!(grants.input_monitoring, "input_monitoring_required");
             let mut command = Command::new(&executable);
             command
                 .arg("--control-fd")
@@ -59,7 +57,55 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
             Ok(command)
         },
         &stopping,
+        &replaced,
     )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyboardGrants {
+    accessibility: bool,
+    input_monitoring: bool,
+}
+
+/// macOS answers a process's Accessibility trust once and keeps that answer,
+/// so this long-lived process never sees a grant made after it started.
+/// A fresh process asks again.
+fn keyboard_grants(executable: &Path) -> Result<KeyboardGrants> {
+    let output = Command::new(executable)
+        .args(["--permission-check", "/dev/stdout"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("run keyboard permission check")?;
+    ensure!(
+        output.status.success(),
+        "keyboard permission check exited with {}",
+        output.status
+    );
+    serde_json::from_slice(&output.stdout).context("read keyboard permission check")
+}
+
+/// launchd keeps running the old binary after the app is replaced on disk.
+/// Flag the replacement so the idle service exits and launchd starts the new one.
+fn watch_replacement(executable: PathBuf, stopping: Arc<AtomicBool>) -> Result<Arc<AtomicBool>> {
+    let identity = |path: &Path| {
+        std::fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    let original = identity(&executable)?;
+    let replaced = Arc::new(AtomicBool::new(false));
+    let flag = replaced.clone();
+    std::thread::spawn(move || {
+        while !stopping.load(Ordering::Relaxed) {
+            std::thread::sleep(REPLACED_CHECK_INTERVAL);
+            // A missing file is mid-swap; wait for the new one to land.
+            if identity(&executable).is_ok_and(|current| current != original) {
+                flag.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    Ok(replaced)
 }
 
 /// Run the service against a fixture engine and a rootless listener.
@@ -83,6 +129,7 @@ pub fn run_simulated(
         &stage,
         |control_fd, stage_fd, root, config| Ok(command(control_fd, stage_fd, root, config)),
         stopping,
+        &AtomicBool::new(false),
     )
 }
 
@@ -323,11 +370,16 @@ fn serve(
     stage: &Stage,
     command: impl Fn(RawFd, RawFd, &Path, &Path) -> Result<Command>,
     stopping: &AtomicBool,
+    replaced: &AtomicBool,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     let mut engine: Option<Engine> = None;
     let mut client: Option<Connection> = None;
     while !stopping.load(Ordering::Relaxed) {
+        if engine.is_none() && client.is_none() && replaced.load(Ordering::Relaxed) {
+            log::info!("executable replaced; exiting so launchd starts the new one");
+            break;
+        }
         // Cancel the departed client's capture before accepting a new client.
         if client.is_none()
             && let Some(running) = &mut engine
