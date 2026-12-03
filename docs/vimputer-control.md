@@ -28,6 +28,12 @@ executable's privacy grants. An error with `error: "input_monitoring_required"`
 or `error: "accessibility_required"` means that the named grant is missing.
 The service remains parked.
 
+To request a grant from the logged-in user's session, open the same signed
+Kanata app bundle with `--request-permissions`. It requests Accessibility
+first, then Input Monitoring on a later invocation if still needed. It exits
+successfully without reading a config, opening keyboard devices, or starting
+a control transport.
+
 ### Park
 
 ```json

@@ -341,6 +341,13 @@ mod cli {
 #[cfg(not(feature = "gui"))]
 pub fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(target_os = "macos")]
+    if args.request_permissions {
+        if let Err(error) = oskbd::request_keyboard_permissions() {
+            eprintln!("{error:#}");
+        }
+        return Ok(());
+    }
     #[cfg(all(feature = "tcp_server", not(feature = "vimputer_control")))]
     if let Some(main_lib::args::Command::Msg(msg_args)) = args.command {
         return main_lib::msg::run(msg_args);

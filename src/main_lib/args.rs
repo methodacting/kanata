@@ -154,6 +154,11 @@ kanata.kbd in the current working directory and
     #[arg(long, verbatim_doc_comment)]
     pub macos_request_permissions: bool,
 
+    /// Ask for the next missing macOS keyboard permission and exit.
+    #[cfg(target_os = "macos")]
+    #[arg(long)]
+    pub request_permissions: bool,
+
     #[cfg(all(
         feature = "tcp_server",
         not(feature = "vimputer_control"),

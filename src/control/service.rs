@@ -34,17 +34,16 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
         |socket| requirement.authorizes(socket),
         &stage,
         |control_fd, stage_fd, root, config| {
-            // This is the same signed launchd executable as the child. Check
-            // here so a build acknowledgement never masks a missing grant.
-            crate::oskbd::ensure_input_monitoring_permission()
-                .map_err(|error| {
-                    log::warn!("{error:#}");
-                    anyhow::anyhow!("input_monitoring_required")
-                })?;
-            crate::oskbd::ensure_accessibility_permission().map_err(|error| {
-                log::warn!("{error:#}");
-                anyhow::anyhow!("accessibility_required")
-            })?;
+            // Report the same next missing grant the console helper will ask
+            // for. The launchd process has no UI session of its own.
+            ensure!(
+                crate::oskbd::accessibility_is_trusted(),
+                "accessibility_required"
+            );
+            ensure!(
+                crate::oskbd::input_monitoring_is_granted(),
+                "input_monitoring_required"
+            );
             let mut command = Command::new(&executable);
             command
                 .arg("--control-fd")

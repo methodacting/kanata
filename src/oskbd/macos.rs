@@ -301,6 +301,36 @@ pub enum AccessibilityPermissionStatus {
     Requested,
 }
 
+pub(crate) fn accessibility_is_trusted() -> bool {
+    // SAFETY: Availability is guaranteed by the macOS deployment target.
+    unsafe { AXIsProcessTrusted() }
+}
+
+fn input_monitoring_access() -> u32 {
+    // SAFETY: The request type is an IOKit constant with no other preconditions.
+    unsafe { IOHIDCheckAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) }
+}
+
+pub(crate) fn input_monitoring_is_granted() -> bool {
+    input_monitoring_access() == K_IOHID_ACCESS_TYPE_GRANTED
+}
+
+fn request_input_monitoring_access() -> bool {
+    // SAFETY: The request type is an IOKit constant with no other preconditions.
+    unsafe { IOHIDRequestAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) }
+}
+
+/// Request one grant in the logged-in user's session. Accessibility
+/// can also grant Input Monitoring on newer versions of macOS.
+pub fn request_keyboard_permissions() -> Result<(), anyhow::Error> {
+    if !accessibility_is_trusted() {
+        request_accessibility_permission()?;
+    } else if !input_monitoring_is_granted() {
+        request_input_monitoring_access();
+    }
+    Ok(())
+}
+
 /// Pre-flight check for Input Monitoring permission. Returns `Ok(())`
 /// if kanata is allowed to observe events; otherwise returns an
 /// `anyhow::Error` that surfaces as the startup failure reason,
@@ -311,21 +341,17 @@ pub enum AccessibilityPermissionStatus {
 /// Monitoring. For a root/LaunchDaemon context that call cannot
 /// display a UI prompt and will return false; the returned error
 /// message then tells the user where to grant it manually.
-pub(crate) fn ensure_input_monitoring_permission() -> Result<(), anyhow::Error> {
+fn ensure_input_monitoring_permission() -> Result<(), anyhow::Error> {
     const HINT: &str = "Enable kanata in System Settings -> Privacy & Security -> \
          Input Monitoring, then re-run kanata.";
-    // SAFETY: plain FFI call with a scalar arg; the symbol is present
-    // on every macOS version kanata supports (10.15+).
-    let status = unsafe { IOHIDCheckAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) };
-    match status {
+    match input_monitoring_access() {
         K_IOHID_ACCESS_TYPE_GRANTED => Ok(()),
         K_IOHID_ACCESS_TYPE_UNKNOWN => {
             log::info!(
                 "macOS Input Monitoring permission not yet decided; \
                  asking IOKit to register kanata under System Settings"
             );
-            // SAFETY: plain FFI call.
-            let granted = unsafe { IOHIDRequestAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) };
+            let granted = request_input_monitoring_access();
             if granted {
                 Ok(())
             } else {
@@ -369,11 +395,7 @@ pub fn request_accessibility_permission() -> Result<AccessibilityPermissionStatu
     // tool launched from Terminal, macOS may attribute trust to Terminal (the
     // responsible process), so this status must not be presented as proof
     // that the kanata binary itself appears as a separate Accessibility item.
-    if unsafe {
-        // SAFETY: plain FFI call with no args; the symbol is present on
-        // every macOS version kanata supports (10.15+).
-        AXIsProcessTrusted()
-    } {
+    if accessibility_is_trusted() {
         return Ok(AccessibilityPermissionStatus::Trusted);
     }
 
@@ -409,7 +431,7 @@ pub fn request_accessibility_permission() -> Result<AccessibilityPermissionStatu
     }
 }
 
-pub(crate) fn ensure_accessibility_permission() -> Result<(), anyhow::Error> {
+fn ensure_accessibility_permission() -> Result<(), anyhow::Error> {
     match request_accessibility_permission()? {
         AccessibilityPermissionStatus::Trusted => Ok(()),
         AccessibilityPermissionStatus::Requested => Err(anyhow!(
