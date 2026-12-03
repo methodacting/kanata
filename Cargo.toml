@@ -161,3 +161,9 @@ opt-level = "z"
 lto = "fat"
 panic = "abort"
 codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
