@@ -23,8 +23,44 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 const ENGINE_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLACED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
+const LOG_DIR: &str = "/Library/Logs/Vimputer";
+const LOG_FILE: &str = "/Library/Logs/Vimputer/kanata.log";
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// launchd discards this daemon's output. Send it, and the engine child's,
+/// to a log file the signed-in user can read.
+fn redirect_output() -> Result<()> {
+    std::fs::create_dir_all(LOG_DIR).context("create Kanata log directory")?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG_FILE)
+        .context("open Kanata log")?;
+    trim_log(&file);
+    for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: both descriptors are valid for the life of the process.
+        ensure!(
+            unsafe { libc::dup2(file.as_raw_fd(), target) } == target,
+            "redirect Kanata output: {}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// Appends land at the new end, so truncating keeps the log bounded.
+fn trim_log(file: &std::fs::File) {
+    if file.metadata().is_ok_and(|metadata| metadata.len() > LOG_LIMIT) {
+        let _ = file.set_len(0);
+    }
+}
+
 /// Bind the launchd service. Its child invokes this same executable in engine mode.
 pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
+    if let Err(error) = redirect_output() {
+        log::warn!("{error:#}");
+    }
+    log::info!("service started ({})", env!("CARGO_PKG_VERSION"));
     let requirement = macos::Requirement::new(requirement)?;
     let (listener, _guard) = macos::bind(path)?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -39,7 +75,16 @@ pub fn run(path: &Path, requirement: &str, stage: Stage) -> Result<()> {
         |control_fd, stage_fd, root, config| {
             // Report the same next missing grant the console helper will ask
             // for. The launchd process has no UI session of its own.
+            if let Ok(file) = std::fs::OpenOptions::new().append(true).open(LOG_FILE) {
+                trim_log(&file);
+            }
             let grants = keyboard_grants(&executable)?;
+            log::info!(
+                "starting engine: accessibility={} input_monitoring={} config={}",
+                grants.accessibility,
+                grants.input_monitoring,
+                config.display()
+            );
             ensure!(grants.accessibility, "accessibility_required");
             ensure!(grants.input_monitoring, "input_monitoring_required");
             let mut command = Command::new(&executable);
