@@ -720,6 +720,31 @@ impl Kanata {
     }
 
     #[cfg(all(unix, feature = "vimputer_control"))]
+    pub(crate) fn finish_hud_edit(&mut self, generation: u64, ticket: u64) -> Result<()> {
+        let control = self.control.as_mut().expect("control runtime");
+        let active = &self.layer_info[self.layout.b().current_layer()].name;
+        anyhow::ensure!(
+            control.generation == Some(generation)
+                && control.edit_ticket == Some(ticket)
+                && active.starts_with("edit."),
+            "HUD edit session has ended"
+        );
+        let column = *self
+            .virtual_keys
+            .get("vimputer-hud-exit")
+            .context("HUD edit exit is missing from the installed build")?
+            as u16;
+        control.edit_ticket = None;
+        // Execute under the engine lock, before another input can enter an edit.
+        self.handle_keystate_changes(&None, Some(column))?;
+        self.prev_keys.clear();
+        self.prev_keys.append(&mut self.cur_keys);
+        self.layout.bm().event(Event::Release(FAKE_KEY_ROW, column));
+        self.check_handle_layer_change(&None);
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "vimputer_control"))]
     fn clear_control_transients(&mut self) {
         #[cfg(all(
             any(target_os = "macos", target_os = "linux", target_os = "android"),
@@ -2168,10 +2193,7 @@ impl Kanata {
                         let control = None::<()>;
                         match control {
                             #[cfg(all(unix, feature = "vimputer_control"))]
-                            Some(control) => control.emit(crate::control::ServerFrame::MessagePush {
-                                generation: control.generation,
-                                message: simple_sexpr_to_json_array(_message),
-                            }),
+                            Some(control) => control.push_message(simple_sexpr_to_json_array(_message)),
                             _ => {
                         #[cfg(feature = "tcp_server")]
                         if let Some(tx) = _tx {

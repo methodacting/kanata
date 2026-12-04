@@ -57,7 +57,7 @@ The service emits one `engine_exited` when it observes an unexpected exit. `gene
 
 ## Engine requests
 
-A direct connection accepts `install`, `status`, `capture_start` and `capture_stop`. The service relays them to its running child. When parked, it answers `status` itself and returns an error for the other three verbs. Use `resume` with the desired build to start again.
+A direct connection accepts `install`, `status`, `capture_start`, `capture_stop` and `finish_hud_edit`. The service relays them to its running child. When parked, it answers `status` itself and rejects the other verbs. Use `resume` with the desired build to start again.
 
 ### Install
 
@@ -104,6 +104,17 @@ After the start reply, Kanata reports the down and up edges of physical keys bef
 
 The idle timer starts at acceptance and resets on each captured edge. Explicit stop, park and a successful install end capture with `stopped`. A failed install leaves the session in place. The event carries the generation capture started in, so a successful install can produce the previous generation's `capture_ended` before its reply. If the service loses its child channel during capture, it reports `disconnected` to the current client when the child has sent no terminal event. Closing the client connection returns input to the engine and discards that client's pending capture events. Capture events are delivered only to the owning connection and are never replayed.
 
+### HUD edit
+
+The generated layout switches to an `edit.` layer and sends `(push-msg <token> vimputer-hud-edit)`. The engine removes the marker and includes an `edit_ticket` on the normal message frame. Each edit entry has a new ticket, including repeated entries into the same layer.
+
+```json
+{"type":"message_push","generation":8,"message":["t32"],"edit_ticket":3}
+{"id":8,"verb":"finish_hud_edit","generation":8,"ticket":3}
+```
+
+The request requires the current build generation, the current ticket and an active `edit.` layer. Under the engine lock it consumes the ticket and activates the installed layout's `vimputer-hud-exit` virtual key. The generated key switches to base and sends the layer-end event. This is the pointer equivalent of pressing Escape in edit mode. An acknowledgement follows the exit events.
+
 ### Errors
 
 ```json
@@ -111,7 +122,7 @@ The idle timer starts at acceptance and resets on each captured edge. Explicit s
 {"type":"error","id":5,"error":"invalid or unsupported request"}
 ```
 
-`id` is null when Kanata cannot decode a request ID. Extra fields and unsupported verbs are rejected. There are no subscription, virtual-key, mouse-position, or file-reload requests. The controlled config parser also refuses `lrld`, `lrld-next`/`lrnx`, `lrld-prev`/`lrpv`, `lrld-num`, `lrld-file`, `setmouse`, and `set🖱`.
+`id` is null when Kanata cannot decode a request ID. Extra fields and unsupported verbs are rejected. The control surface excludes subscriptions, arbitrary virtual-key activation, mouse positioning and file reload. The controlled config parser also refuses `lrld`, `lrld-next`/`lrnx`, `lrld-prev`/`lrpv`, `lrld-num`, `lrld-file`, `setmouse`, and `set🖱`.
 
 ### Engine events
 

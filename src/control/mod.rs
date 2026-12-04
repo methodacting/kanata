@@ -64,6 +64,11 @@ enum Request {
         id: u64,
         session: u64,
     },
+    FinishHudEdit {
+        id: u64,
+        generation: u64,
+        ticket: u64,
+    },
 }
 
 impl Request {
@@ -74,6 +79,7 @@ impl Request {
             | Self::Park { id }
             | Self::CaptureStart { id, .. }
             | Self::CaptureStop { id, .. }
+            | Self::FinishHudEdit { id, .. }
             | Self::Resume { id, .. } => id,
         }
     }
@@ -86,6 +92,7 @@ impl Request {
             | Self::Park { id }
             | Self::CaptureStart { id, .. }
             | Self::CaptureStop { id, .. }
+            | Self::FinishHudEdit { id, .. }
             | Self::Resume { id, .. } => id,
         };
         std::mem::replace(id, new_id)
@@ -126,6 +133,8 @@ pub(crate) enum ServerFrame {
     MessagePush {
         generation: Option<u64>,
         message: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit_ticket: Option<u64>,
     },
     LayerChange {
         generation: Option<u64>,
@@ -200,6 +209,8 @@ pub(crate) struct Control {
     install_events: Option<Vec<ServerFrame>>,
     capture: Option<Capture>,
     held_keys: HeldKeys,
+    next_edit_ticket: u64,
+    pub(crate) edit_ticket: Option<u64>,
 }
 
 impl Control {
@@ -212,6 +223,8 @@ impl Control {
             install_events: None,
             capture: None,
             held_keys: HeldKeys::default(),
+            next_edit_ticket: 0,
+            edit_ticket: None,
         }
     }
 
@@ -234,9 +247,27 @@ impl Control {
 
     pub(crate) fn begin_install(&mut self, build_id: String, generation: u64) {
         self.end_capture(CaptureEnd::Stopped);
+        self.edit_ticket = None;
         self.build_id = build_id;
         self.generation = Some(generation);
         self.install_events = Some(Vec::new());
+    }
+
+    pub(crate) fn push_message(&mut self, mut message: Value) {
+        let edit_ticket = match message.as_array_mut() {
+            Some(parts) if parts.len() == 2 && parts[1] == "vimputer-hud-edit" => {
+                parts.pop();
+                self.next_edit_ticket += 1;
+                self.edit_ticket = Some(self.next_edit_ticket);
+                self.edit_ticket
+            }
+            _ => None,
+        };
+        self.emit(ServerFrame::MessagePush {
+            generation: self.generation,
+            message,
+            edit_ticket,
+        });
     }
 
     fn send_reply(&mut self, reply: ServerFrame) -> bool {
@@ -372,9 +403,11 @@ pub fn serve_inherited(
         while let Ok(true) = read_frame(&mut reader, &mut line, MAX_REQUEST_BYTES as u64) {
             let request = serde_json::from_slice::<Request>(&line);
             let install = matches!(&request, Ok(Request::Install { .. }));
-            let capture = matches!(
+            let wake_after_reply = matches!(
                 &request,
-                Ok(Request::CaptureStart { .. } | Request::CaptureStop { .. })
+                Ok(Request::CaptureStart { .. }
+                    | Request::CaptureStop { .. }
+                    | Request::FinishHudEdit { .. })
             );
             let mut engine = kanata.lock();
             let reply = match request {
@@ -388,7 +421,7 @@ pub fn serve_inherited(
                 .expect("control runtime")
                 .send_reply(reply);
             drop(engine);
-            if (install || capture) && success {
+            if (install || wake_after_reply) && success {
                 wake();
             }
             if !sent {
@@ -405,6 +438,7 @@ pub fn serve_inherited(
             let mut engine = kanata.lock();
             let control = engine.control.as_mut().expect("control runtime");
             control.end_capture(CaptureEnd::Disconnected);
+            control.edit_ticket = None;
             control.client = None;
         }
         wake();
@@ -452,6 +486,11 @@ fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
                 .expect("control runtime")
                 .stop_capture(session),
         ),
+        Request::FinishHudEdit {
+            id,
+            generation,
+            ticket,
+        } => (id, engine.finish_hud_edit(generation, ticket)),
     };
     if let Err(error) = result {
         return ServerFrame::Error {

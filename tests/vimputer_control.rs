@@ -145,6 +145,61 @@ fn assert_gone(pid: i32) {
 }
 
 #[test]
+fn finish_hud_edit_rejects_a_previous_ticket_in_the_same_layer() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let stage = temp.path().join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(
+        stage.join("edit.kbd"),
+        r"
+(defsrc a b)
+(defvirtualkeys vimputer-hud-exit (multi (layer-switch base) (push-msg ended)))
+(deflayer base (multi (layer-switch edit.layer) (push-msg edited vimputer-hud-edit)) b)
+(deflayer edit.layer XX XX)
+",
+    )
+    .unwrap();
+    let path = temp.path().join("control.sock");
+    let _service = TestService::start(&path, &stage, None);
+    let (mut writer, mut reader) = connect(&path);
+    send(
+        &mut writer,
+        json!({"id":1,"verb":"resume","path":"edit.kbd","build_id":"edit","generation":7,"hold":[]}),
+    );
+    let first = response(&mut reader, 1);
+    let pid = first["status"]["pid"].as_i64().unwrap();
+    let edit = |reader: &mut BufReader<UnixStream>| {
+        std::fs::write(stage.join(format!("press-{pid}")), "").unwrap();
+        let pushed = receive(reader);
+        assert_eq!(pushed["message"], json!(["edited"]));
+        assert_eq!(pushed["generation"], 7);
+        assert_eq!(receive(reader)["active_layer"], "edit.layer");
+        pushed["edit_ticket"].as_u64().unwrap()
+    };
+    let first = edit(&mut reader);
+    let finish = |writer: &mut UnixStream, id, generation, ticket| {
+        send(
+            writer,
+            json!({"id":id,"verb":"finish_hud_edit","generation":generation,"ticket":ticket}),
+        );
+    };
+    finish(&mut writer, 2, 7, first);
+    assert_eq!(receive(&mut reader)["message"], json!(["ended"]));
+    assert_eq!(receive(&mut reader)["active_layer"], "base");
+    assert_eq!(response(&mut reader, 2)["status"]["active_layer"], "base");
+    let next = edit(&mut reader);
+    assert_ne!(first, next);
+    finish(&mut writer, 3, 7, first);
+    assert_eq!(response(&mut reader, 3)["type"], "error");
+    finish(&mut writer, 4, 6, next);
+    assert_eq!(response(&mut reader, 4)["type"], "error");
+    finish(&mut writer, 5, 7, next);
+    assert_eq!(receive(&mut reader)["message"], json!(["ended"]));
+    assert_eq!(receive(&mut reader)["active_layer"], "base");
+    assert_eq!(response(&mut reader, 5)["status"]["active_layer"], "base");
+}
+
+#[test]
 fn restricted_control_stream() {
     if std::env::var_os(FIXTURE_CHILD).is_some() {
         run_fixture_child();
