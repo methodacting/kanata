@@ -111,6 +111,7 @@ where
     pub rpt_action: Option<&'a Action<'a, T>>,
     pub historical_keys: History<KeyCode>,
     pub historical_inputs: History<KCoord>,
+    external_inputs: std::vec::Vec<KCoord>,
     /// Historical inputs where tap-holds that resolve to a hold or timeout are deleted.
     /// Used for prior-idle calculations.
     /// Ideally whether timeout behaviour is excluded would be configurable such that
@@ -339,6 +340,10 @@ pub enum State<'a, T: 'a> {
     NoOpInput {
         coord: KCoord,
     },
+    LazyModifier {
+        coord: KCoord,
+        keycode: KeyCode,
+    },
 }
 impl<T> Copy for State<'_, T> {}
 impl<T> Clone for State<'_, T> {
@@ -360,6 +365,7 @@ impl<'a, T: 'a> State<'a, T> {
             | LayerModifier { coord, .. }
             | Custom { coord, .. }
             | NoOpInput { coord }
+            | LazyModifier { coord, .. }
             | RepeatingSequence { coord, .. } => Some(*coord),
             _ => None,
         }
@@ -388,6 +394,7 @@ impl<'a, T: 'a> State<'a, T> {
             | LayerModifier { coord, .. }
             | RepeatingSequence { coord, .. }
             | NoOpInput { coord }
+            | LazyModifier { coord, .. }
                 if coord == c =>
             {
                 None
@@ -1276,6 +1283,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             rpt_action: None,
             historical_keys: History::new(),
             historical_inputs: History::new(),
+            external_inputs: std::vec::Vec::new(),
             historical_inputs_sans_holds_or_timeouts: History::new(),
             rpt_multikey_key_buffer: unsafe { MultiKeyBuffer::new() },
             quick_tap_hold_timeout: false,
@@ -1526,7 +1534,8 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
         let active_layer = self.current_layer() as u16;
         if let Some(chv2) = self.chords_v2.as_mut() {
             self.queue.extend(chv2.tick_chv2(active_layer).drain(0..));
-            if let chord_action @ Some(_) = chv2.get_action_chv2() {
+            if let chord_action @ Some((coord, ..)) = chv2.get_action_chv2() {
+                self.activate_lazy_modifiers(coord);
                 self.action_queue.push_back(chord_action);
                 self.oneshot.pause_input_processing_ticks =
                     self.oneshot.pause_input_processing_delay;
@@ -1749,6 +1758,22 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
         }
         current_custom
     }
+    fn activate_lazy_modifiers(&mut self, partner: KCoord) {
+        for state in &mut self.states {
+            let LazyModifier { coord, keycode } = *state else {
+                continue;
+            };
+            if coord != partner {
+                *state = NormalKey {
+                    coord,
+                    keycode,
+                    flags: NormalKeyFlags(0),
+                };
+                self.historical_keys.push_front(keycode);
+            }
+        }
+    }
+
     fn dequeue(&mut self, queue: Queued) -> CustomEvent<'a, T> {
         use Event::*;
         match queue.event {
@@ -1820,6 +1845,9 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             }
 
             Press(i, j) => {
+                if i == REAL_KEY_ROW {
+                    self.activate_lazy_modifiers((i, j));
+                }
                 let mut layer_stack = self.trans_resolution_layer_order().into_iter();
                 let mut custom_activation_count = 0;
                 if let Some(tde) = &mut self.tap_dance_eager {
@@ -1896,6 +1924,11 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
         let event = Event::Press(row, column);
         self.record_press_history(event);
         self.dequeue(event.into())
+    }
+
+    /// Replace inputs available to switch predicates without sending key events.
+    pub fn set_external_inputs(&mut self, inputs: std::vec::Vec<KCoord>) {
+        self.external_inputs = inputs;
     }
 
     fn record_press_history(&mut self, event: Event) {
@@ -2233,6 +2266,9 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                     prev_queue_len: QueueLen::MAX,
                 });
             }
+            &Action::LazyModifier(keycode) => {
+                let _ = self.states.push(State::LazyModifier { coord, keycode });
+            }
             &KeyCode(keycode) => {
                 self.last_press_tracker.update_coord(coord);
                 // Most-recent-first!
@@ -2499,17 +2535,21 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             }
             Switch(sw) => {
                 let active_keys = self.states.iter().filter_map(State::keycode);
-                let active_coords = self.states.iter().filter_map(|s| {
-                    let coord = s.coord();
-                    match s.is_oneshot()
-                        && self
-                            .oneshot
-                            .osht_is_released(coord.expect("all oneshot have coords"))
-                    {
-                        false => coord,
-                        true => None,
-                    }
-                });
+                let active_coords = self
+                    .states
+                    .iter()
+                    .filter_map(|s| {
+                        let coord = s.coord();
+                        match s.is_oneshot()
+                            && self
+                                .oneshot
+                                .osht_is_released(coord.expect("all oneshot have coords"))
+                        {
+                            false => coord,
+                            true => None,
+                        }
+                    })
+                    .chain(self.external_inputs.iter().copied());
                 let historical_keys = self.historical_keys.iter_hevents();
                 let historical_coords = self.historical_inputs.iter_hevents();
                 let layers = self.trans_resolution_layer_order().into_iter();

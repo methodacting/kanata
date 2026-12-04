@@ -145,6 +145,78 @@ fn assert_gone(pid: i32) {
 }
 
 #[test]
+fn app_facts_change_predicates_without_ending_the_hud_edit() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let stage = temp.path().join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(
+        stage.join("app.kbd"),
+        r"
+(defsrc a b)
+(defvirtualkeys app.browser nop0 state.marker nop0 vimputer-hud-exit (layer-switch base))
+(deflayer base (multi (layer-switch edit.layer) (push-msg edited vimputer-hud-edit)) b)
+(deflayer edit.layer XX (switch ((input virtual app.browser)) (push-msg browser) break () (push-msg other) break))
+",
+    )
+    .unwrap();
+    let path = temp.path().join("control.sock");
+    let _service = TestService::start(&path, &stage, None);
+    let (mut writer, mut reader) = connect(&path);
+    send(
+        &mut writer,
+        json!({"id":1,"verb":"resume","path":"app.kbd","build_id":"app",
+        "generation":7,"hold":[],"app_facts":["app.browser"]}),
+    );
+    let started = response(&mut reader, 1);
+    let pid = started["status"]["pid"].as_i64().unwrap();
+    let press = || std::fs::write(stage.join(format!("press-{pid}")), "").unwrap();
+    press();
+    let entered = receive(&mut reader);
+    assert_eq!(entered["message"], json!(["edited"]));
+    let ticket = entered["edit_ticket"].as_u64().unwrap();
+    assert_eq!(receive(&mut reader)["active_layer"], "edit.layer");
+    assert_eq!(receive(&mut reader)["message"], json!(["browser"]));
+
+    for (id, generation, app_facts, kind, matched) in [
+        (2, 7, json!([]), "ok", "other"),
+        (3, 6, json!(["app.browser"]), "error", "other"),
+        (
+            4,
+            7,
+            json!(["app.browser", "state.marker"]),
+            "error",
+            "other",
+        ),
+        (
+            5,
+            7,
+            json!(["app.browser", "app.unknown"]),
+            "error",
+            "other",
+        ),
+        (6, 7, json!(["app.browser"]), "ok", "browser"),
+    ] {
+        send(
+            &mut writer,
+            json!({"id":id,"verb":"set_app_facts","generation":generation,"app_facts":app_facts}),
+        );
+        let reply = response(&mut reader, id);
+        assert_eq!(reply["type"], kind);
+        if kind == "ok" {
+            assert_eq!(reply["status"]["active_layer"], "edit.layer");
+        }
+        press();
+        assert_eq!(receive(&mut reader)["message"], json!([matched]));
+    }
+
+    send(
+        &mut writer,
+        json!({"id":7,"verb":"finish_hud_edit","generation":7,"ticket":ticket}),
+    );
+    assert_eq!(response(&mut reader, 7)["status"]["active_layer"], "base");
+}
+
+#[test]
 fn finish_hud_edit_rejects_a_previous_ticket_in_the_same_layer() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let stage = temp.path().join("stage");

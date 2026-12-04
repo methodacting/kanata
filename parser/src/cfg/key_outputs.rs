@@ -127,6 +127,7 @@ pub(crate) fn add_key_output_from_action_to_key_pos(
         Action::NoOp
         | Action::Trans
         | Action::Repeat
+        | Action::LazyModifier(_)
         | Action::Layer(_)
         | Action::DefaultLayer(_)
         | Action::Sequence { .. }

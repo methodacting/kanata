@@ -10,6 +10,7 @@ pub const TAP_HOLD_PRESS: &str = "tap-hold-press";
 pub const TAP_HOLD_PRESS_A: &str = "tap⬓↓";
 pub const TAP_HOLD_RELEASE: &str = "tap-hold-release";
 pub const TAP_HOLD_RELEASE_A: &str = "tap⬓↑";
+pub const LAZY_MODIFIER: &str = "lazy-modifier";
 pub const TAP_HOLD_PRESS_TIMEOUT: &str = "tap-hold-press-timeout";
 pub const TAP_HOLD_PRESS_TIMEOUT_A: &str = "tap⬓↓timeout";
 pub const TAP_HOLD_RELEASE_TIMEOUT: &str = "tap-hold-release-timeout";
@@ -155,6 +156,7 @@ pub fn is_list_action(ac: &str) -> bool {
         TAP_HOLD_RELEASE,
         TAP_HOLD_RELEASE_A,
         TAP_HOLD_PRESS_TIMEOUT,
+        LAZY_MODIFIER,
         TAP_HOLD_PRESS_TIMEOUT_A,
         TAP_HOLD_RELEASE_TIMEOUT,
         TAP_HOLD_RELEASE_TIMEOUT_A,

@@ -1672,6 +1672,15 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
             parse_tap_hold(&ac[1..], s, HoldTapConfig::HoldOnOtherKeyPress)
         }
         TAP_HOLD_ORDER => parse_tap_hold_order(&ac[1..], s),
+        LAZY_MODIFIER => {
+            let [modifier] = &ac[1..] else {
+                bail!("lazy-modifier expects one modifier key");
+            };
+            match parse_action(modifier, s)? {
+                Action::KeyCode(key) if key.is_mod() => Ok(s.a.sref(Action::LazyModifier(*key))),
+                _ => bail_expr!(modifier, "lazy-modifier requires a modifier key"),
+            }
+        }
         TAP_HOLD_RELEASE | TAP_HOLD_RELEASE_A => {
             parse_tap_hold(&ac[1..], s, HoldTapConfig::PermissiveHold)
         }

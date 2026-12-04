@@ -193,6 +193,7 @@ pub(crate) fn find_chords_coords(
         | Action::Src
         | Action::Repeat
         | Action::KeyCode(_)
+        | Action::LazyModifier(_)
         | Action::MultipleKeyCodes(_)
         | Action::Layer(_)
         | Action::DefaultLayer(_)
@@ -249,6 +250,7 @@ pub(crate) fn fill_chords(
         | Action::Repeat
         | Action::Src
         | Action::KeyCode(_)
+        | Action::LazyModifier(_)
         | Action::MultipleKeyCodes(_)
         | Action::Layer(_)
         | Action::DefaultLayer(_)
