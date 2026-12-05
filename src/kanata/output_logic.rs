@@ -86,6 +86,30 @@ pub(super) fn release_key(kb: &mut KbdOut, osc: OsCode) -> Result<(), std::io::E
         },
     }
 }
+
+/// A consumed chord otherwise looks like a bare Win or Alt tap to Windows.
+#[cfg(all(
+    windows,
+    feature = "vimputer_control",
+    not(any(feature = "interception_driver", feature = "passthru_ahk"))
+))]
+pub(super) fn mask_menu_modifier(kb: &mut KbdOut, key: KeyCode) -> Result<(), std::io::Error> {
+    if matches!(
+        key,
+        KeyCode::LGui | KeyCode::RGui | KeyCode::LAlt | KeyCode::RAlt
+    ) {
+        // Send the unassigned VK directly so it cannot become a scan code.
+        const MASK: u16 = 0xE8;
+        for value in [KeyValue::Press, KeyValue::Release] {
+            #[cfg(not(feature = "simulated_output"))]
+            kb.write_code_raw(MASK, value)?;
+            #[cfg(feature = "simulated_output")]
+            kb.write_code(u32::from(MASK), value)?;
+        }
+    }
+    Ok(())
+}
+
 fn osc_to_btn(osc: OsCode) -> Btn {
     use Btn::*;
     use OsCode::*;

@@ -1755,6 +1755,15 @@ impl Kanata {
         let cur_keys = &mut self.cur_keys;
         cur_keys.extend(layout.keycodes());
         let mut reverse_release_order = false;
+        #[cfg(all(
+            windows,
+            feature = "vimputer_control",
+            not(any(feature = "interception_driver", feature = "passthru_ahk"))
+        ))]
+        let restored_keys: &[KeyCode] = match custom_event {
+            CustomEvent::Release(CustomAction::Suppressed { suppressed_keys }) => suppressed_keys,
+            _ => &[],
+        };
 
         // Deal with unmodded and other early custom actions.
         // Unlike other custom actions, these should come before key presses and releases.
@@ -1895,6 +1904,14 @@ impl Kanata {
             if cur_keys.contains(k) {
                 continue;
             }
+            #[cfg(all(
+                windows,
+                feature = "vimputer_control",
+                not(any(feature = "interception_driver", feature = "passthru_ahk"))
+            ))]
+            if self.suppressed_keys.contains(k) {
+                mask_menu_modifier(&mut self.kbd_out, *k)?;
+            }
             log::debug!("key release   {:?}", k);
             if let Err(e) = release_key(&mut self.kbd_out, k.into()) {
                 bail!("failed to release key: {:?}", e);
@@ -1998,6 +2015,15 @@ impl Kanata {
 
                 if let Err(e) = press_key(&mut self.kbd_out, k.into()) {
                     bail!("failed to press key: {:?}", e);
+                }
+                #[cfg(all(
+                    windows,
+                    feature = "vimputer_control",
+                    not(any(feature = "interception_driver", feature = "passthru_ahk"))
+                ))]
+                if restored_keys.contains(k) {
+                    // The restored press can become another bare modifier tap.
+                    mask_menu_modifier(&mut self.kbd_out, *k)?;
                 }
             }
         }
