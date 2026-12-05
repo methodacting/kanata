@@ -80,7 +80,10 @@ impl Kanata {
             true
         });
 
-        log::info!("Windows keyboard hook installed");
+        match thread_desktop_name() {
+            Some(name) => log::info!("Windows keyboard hook installed on desktop {name}"),
+            None => log::info!("Windows keyboard hook installed"),
+        }
 
         use OsCode::*;
         let oscodes_for_mhook_active = &[
@@ -342,6 +345,33 @@ enum RecvValue {
 enum CanBlock {
     YesCanBlock,
     NoMustPeriodicPoll,
+}
+
+fn thread_desktop_name() -> Option<String> {
+    use winapi::um::{
+        processthreadsapi::GetCurrentThreadId,
+        winuser::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME},
+    };
+
+    let mut name = [0u16; 256];
+    let mut bytes = 0;
+    // SAFETY: the desktop handle is borrowed and the output buffer holds 512 bytes.
+    let success = unsafe {
+        GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()).cast(),
+            UOI_NAME as i32,
+            name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32,
+            &mut bytes,
+        )
+    };
+    (success != 0).then(|| {
+        let len = name
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(name.len());
+        String::from_utf16_lossy(&name[..len])
+    })
 }
 
 fn preprocessor_recv(preprocess_rx: &Receiver<KeyEvent>, can_block: CanBlock) -> RecvValue {
