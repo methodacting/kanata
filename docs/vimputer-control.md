@@ -6,11 +6,12 @@ Build Kanata with Cargo's `vimputer_control` feature. The build disables the TCP
 
 - **macOS service.** Launch the executable with `--control-socket PATH --client-requirement REQ --staged-dir DIR`. The socket directory and canonical ancestors must be root-owned and writable only by root. A sibling lock guards the socket path. The service checks each peer's kernel audit token against the startup code-signing requirement through Security.framework before reading a command. Use a requirement identifying the intended client and signer. A failed check closes the connection. The service starts without an engine and uses the same executable for its child.
 - **Direct engine.** On Linux or macOS, create a connected Unix stream socketpair and start Kanata with `--control-fd N --staged-dir DIR --cfg build/main.kbd --nodelay --no-wait`. Inherit exactly one endpoint as FD `N` (at least 3). The endpoint is the credential. The engine marks it close-on-exec and starts its normal input backend. Its initial build ID is the stage-relative config path and its generation is `null` until its first successful `install`. The direct adapter parks by stopping and reaping the engine and resumes by starting a fresh one.
-- Validate a staged config without opening hardware or a transport using `--check --staged-dir DIR --cfg build/main.kbd`. The Windows inherited pipe is deferred.
+- **Windows direct engine.** Build the console binary with `winiov2,vimputer_control`. Start it in the interactive user's session with `--control-stdio --staged-dir DIR --cfg build/main.kbd --nodelay --no-wait`. Requests arrive on inherited stdin, replies and events leave on inherited stdout, and diagnostics go to stderr. The engine installs its Windows hook after the first successful install. On control EOF or write failure, it releases tracked output and exits.
+- Validate a staged config without opening hardware or a transport using `--check --staged-dir DIR --cfg build/main.kbd`.
 
 ## Framing
 
-Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must fit in 16,384 bytes. An oversized or unterminated line closes the connection. Each request supplies an unsigned 64-bit `id`. Use distinct IDs for outstanding requests. Replies include their request ID. Events share the stream and can interleave with replies. One authorized client at a time can connect to the service. Disconnecting the client cancels its capture and normally leaves the engine running. A slow client can be disconnected.
+Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must fit in 16,384 bytes. An oversized or unterminated line closes the connection. Each request supplies an unsigned 64-bit `id`. Use distinct IDs for outstanding requests. Replies include their request ID. Events share the stream and can interleave with replies. One authorized client at a time can connect to the service. Disconnecting a Unix client cancels its capture. Disconnecting the Windows parent shuts down its direct engine. A slow client can be disconnected.
 
 ## Service lifecycle
 
@@ -57,6 +58,8 @@ The service emits one `engine_exited` when it observes an unexpected exit. `gene
 
 ## Engine requests
 
+Keyboard recording is available over the Unix control channel. Windows rejects recording requests.
+
 A direct connection accepts `install`, `status`, `capture_start`, `capture_stop`, `finish_hud_edit` and `set_desktop_facts`. The service relays them to its running child. When parked, it answers `status` itself and rejects the other verbs. Use `resume` with the desired build to start again.
 
 ### Install
@@ -68,7 +71,7 @@ A direct connection accepts `install`, `status`, `capture_start`, `capture_stop`
 
 `build_id` is a nonempty client-supplied string. `generation` is a client-supplied unsigned 64-bit integer that Kanata reports verbatim. `hold` is a required array of `defvirtualkeys` names in the new build. Kanata presses them in list order and ignores repeated names. Use `[]` to load the layout with all virtual keys initially clear.
 
-`path` is stage-relative or absolute underneath the canonical stage. Top-level includes and zippychord dictionaries resolve relative to the main config or under the same absolute stage root. Kanata opens regular files through its stage directory handle and rejects parent traversal and symlinks inside the stage. Inline `defchordsv2` is supported. Its file include form is disabled. Publish complete builds before installing them.
+`path` is stage-relative or absolute underneath the canonical stage. Top-level includes and zippychord dictionaries resolve relative to the main config or under the same absolute stage root. Kanata rejects parent traversal and symlinks inside the stage. Unix opens each component relative to the stage directory handle. Windows opens staged files under the canonical stage and rejects reparse points and alternate streams. Inline `defchordsv2` is supported. Its file include form is disabled. Publish complete builds before installing them.
 
 Install takes the engine lock through parsing, validation, releasing prior outputs, replacing the layout, clearing transient state, pressing the requested virtual keys, and queuing the reply. A parse failure or unknown `hold` name leaves the running build and generation in place. Input waiting for the engine lock sees the new layout with those presses already applied. This also applies when reinstalling the same path with a different hold list.
 

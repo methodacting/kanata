@@ -1,12 +1,19 @@
 #[cfg(all(feature = "vimputer_control", feature = "cmd"))]
 compile_error!("vimputer_control and cmd cannot be enabled together");
 
+#[cfg(all(
+    windows,
+    feature = "vimputer_control",
+    any(feature = "gui", feature = "interception_driver")
+))]
+compile_error!("Windows vimputer_control requires the console LLHOOK/SendInput backend");
+
 use anyhow::{Error, Result, anyhow};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-#[cfg(all(unix, feature = "vimputer_control"))]
+#[cfg(all(any(unix, windows), feature = "vimputer_control"))]
 pub mod control;
 pub mod gamepad;
 #[cfg(all(target_os = "windows", feature = "gui"))]

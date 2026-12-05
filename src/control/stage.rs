@@ -1,25 +1,36 @@
 use anyhow::{Context, Result, bail, ensure};
 use kanata_parser::cfg::{Cfg, FileContentProvider, new_from_provider};
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 /// The directory handle pins the staging root across renames.
 pub struct Stage {
     root: PathBuf,
+    #[cfg(unix)]
     directory: File,
 }
 
 impl Stage {
     pub fn open(path: &Path) -> Result<Self> {
         let root = path.canonicalize().context("resolve staged directory")?;
+        #[cfg(unix)]
         let directory = open_below(File::open("/")?, root.strip_prefix("/")?, true)
             .context("open staged directory")?;
-        Ok(Self { root, directory })
+        #[cfg(windows)]
+        ensure!(root.is_dir(), "staging root must be a directory");
+        Ok(Self {
+            root,
+            #[cfg(unix)]
+            directory,
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -80,7 +91,10 @@ impl Stage {
 
     fn read(&self, path: &Path) -> Result<String> {
         ensure!(!path.as_os_str().is_empty(), "empty staged path");
+        #[cfg(unix)]
         let mut file = open_below(self.directory.try_clone()?, path, false)?;
+        #[cfg(windows)]
+        let mut file = self.open_file(path)?;
         ensure!(
             file.metadata()?.is_file(),
             "staged config must be a regular file"
@@ -89,8 +103,47 @@ impl Stage {
         file.read_to_string(&mut text)?;
         Ok(text)
     }
+    #[cfg(windows)]
+    fn open_file(&self, path: &Path) -> Result<File> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+        // The controller and child are the same interactive user. Reject reparse
+        // points and alternate streams within its staging directory.
+        const REPARSE_POINT: u32 = 0x400;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut target = self.root.clone();
+        let mut components = path.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                bail!("staged paths must use ordinary path components");
+            };
+            let name = name.to_str().context("staged path must be valid Unicode")?;
+            ensure!(
+                !name.contains(':') && !name.ends_with(['.', ' ']),
+                "invalid staged path component"
+            );
+            target.push(name);
+            if components.peek().is_some() {
+                let metadata = target.symlink_metadata()?;
+                ensure!(
+                    metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0,
+                    "staged parent must be an ordinary directory"
+                );
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(target)?;
+        ensure!(
+            file.metadata()?.file_attributes() & REPARSE_POINT == 0,
+            "staged file is a reparse point"
+        );
+        Ok(file)
+    }
 }
 
+#[cfg(unix)]
 fn open_below(mut directory: File, path: &Path, directory_only: bool) -> Result<File> {
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {

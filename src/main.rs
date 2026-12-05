@@ -6,7 +6,10 @@ mod main_lib;
 use anyhow::{Result, bail};
 #[cfg(not(feature = "gui"))]
 use clap::Parser;
-#[cfg(all(not(feature = "gui"), not(all(unix, feature = "vimputer_control"))))]
+#[cfg(all(
+    not(feature = "gui"),
+    not(all(any(unix, windows), feature = "vimputer_control"))
+))]
 use kanata_parser::cfg;
 #[cfg(not(feature = "gui"))]
 use kanata_state_machine::*;
@@ -18,6 +21,8 @@ use simplelog::{format_description, *};
 #[cfg(not(feature = "gui"))]
 mod cli {
     use super::*;
+    #[cfg(all(windows, feature = "vimputer_control"))]
+    use anyhow::Context;
 
     fn init_logging(args: &Args) {
         let log_lvl = match (args.debug, args.trace, args.quiet) {
@@ -35,6 +40,12 @@ mod cli {
             version = 2,
             "[hour]:[minute]:[second].[subsecond digits:4]"
         ));
+        #[cfg(all(windows, feature = "vimputer_control"))]
+        {
+            WriteLogger::init(log_lvl, log_cfg.build(), std::io::stderr())
+                .expect("logger can init");
+        }
+        #[cfg(not(all(windows, feature = "vimputer_control")))]
         CombinedLogger::init(vec![TermLogger::new(
             log_lvl,
             log_cfg.build(),
@@ -92,7 +103,7 @@ mod cli {
             std::process::exit(1);
         }
 
-        #[cfg(all(unix, feature = "vimputer_control"))]
+        #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
         if args.cfg_stdin {
             bail!("vimputer_control requires an initial staged --cfg");
         }
@@ -112,12 +123,12 @@ mod cli {
             vec![]
         };
 
-        #[cfg(all(unix, feature = "vimputer_control"))]
+        #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
         if args.cfg.as_ref().is_none_or(|paths| paths.len() != 1) {
             bail!("vimputer_control requires exactly one initial --cfg");
         }
 
-        #[cfg(not(all(unix, feature = "vimputer_control")))]
+        #[cfg(not(all(any(unix, windows), feature = "vimputer_control")))]
         if config_string.is_none() {
             if let Some(config_file) = cfg_paths.first() {
                 if !config_file.exists() {
@@ -133,7 +144,7 @@ mod cli {
 
         if args.check {
             log::info!("validating config only and exiting");
-            #[cfg(all(unix, feature = "vimputer_control"))]
+            #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
             let status = {
                 let stage = open_stage(args)?;
                 if let Err(error) = stage.load(&cfg_paths[0]) {
@@ -143,7 +154,7 @@ mod cli {
                     0
                 }
             };
-            #[cfg(not(all(unix, feature = "vimputer_control")))]
+            #[cfg(not(all(any(unix, windows), feature = "vimputer_control")))]
             let status = if let Some(ref cfg_str) = config_string {
                 use rustc_hash::FxHashMap;
                 match cfg::new_from_str(cfg_str, FxHashMap::default()) {
@@ -207,7 +218,7 @@ mod cli {
         ))
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     fn open_stage(args: &Args) -> Result<control::Stage> {
         let path = args
             .staged_dir
@@ -241,15 +252,17 @@ mod cli {
                 .transpose()?
         };
         let (args, _config_string) = cli_init(cli)?;
+        #[cfg(all(windows, feature = "vimputer_control"))]
+        anyhow::ensure!(cli.control_stdio, "specify --control-stdio");
         #[cfg(all(unix, feature = "vimputer_control"))]
         let inherited = inherited.ok_or_else(|| anyhow::anyhow!("specify --control-fd"))?;
-        #[cfg(all(unix, feature = "vimputer_control"))]
+        #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
         let kanata_arc = std::sync::Arc::new(parking_lot::Mutex::new(Kanata::new_controlled(
             &args,
             open_stage(cli)?,
         )?));
 
-        #[cfg(not(all(unix, feature = "vimputer_control")))]
+        #[cfg(not(all(any(unix, windows), feature = "vimputer_control")))]
         let kanata_arc = if let Some(cfg_str) = _config_string {
             use rustc_hash::FxHashMap;
             let kanata = Kanata::new_from_str(&cfg_str, FxHashMap::default())?;
@@ -277,6 +290,10 @@ mod cli {
         control::install_engine_shutdown(kanata_arc.clone())?;
         #[cfg(all(unix, feature = "vimputer_control"))]
         let _first_install = control::serve_inherited(inherited, kanata_arc.clone(), tx.clone())?;
+        #[cfg(all(windows, feature = "vimputer_control"))]
+        control::serve_stdio(kanata_arc.clone(), tx.clone())?
+            .recv()
+            .context("control closed before installing the first build")?;
         #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
         if cli.staged_dir_fd.is_some() {
             _first_install.recv().map_err(|_| {

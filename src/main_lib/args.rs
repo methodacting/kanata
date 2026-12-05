@@ -53,7 +53,7 @@ kanata.kbd in the current working directory and
     pub tcp_server_address: Option<SocketAddrWrapper>,
 
     /// Directory containing staged builds and their includes.
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     #[arg(long)]
     pub staged_dir: Option<PathBuf>,
 
@@ -61,6 +61,11 @@ kanata.kbd in the current working directory and
     #[cfg(all(unix, feature = "vimputer_control"))]
     #[arg(long)]
     pub control_fd: Option<i32>,
+
+    /// Use inherited stdin and stdout for Vimputer control frames.
+    #[cfg(all(windows, feature = "vimputer_control"))]
+    #[arg(long, requires = "staged_dir", conflicts_with = "check")]
+    pub control_stdio: bool,
 
     #[cfg(all(target_os = "macos", feature = "vimputer_control"))]
     #[arg(long, hide = true, requires_all = ["control_fd", "staged_dir"])]

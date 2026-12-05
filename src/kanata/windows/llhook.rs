@@ -18,7 +18,7 @@ impl Kanata {
         ui: crate::gui::system_tray_ui::SystemTrayUi,
     ) -> Result<()> {
         // Display debug and panic output when launched from a terminal.
-        #[cfg(not(feature = "gui"))]
+        #[cfg(not(any(feature = "gui", feature = "vimputer_control")))]
         unsafe {
             use winapi::um::wincon::*;
             if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
@@ -79,6 +79,8 @@ impl Kanata {
             try_send_panic(&kb_preprocess_tx, key_event);
             true
         });
+
+        log::info!("Windows keyboard hook installed");
 
         use OsCode::*;
         let oscodes_for_mhook_active = &[

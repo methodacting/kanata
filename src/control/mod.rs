@@ -17,12 +17,16 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(unix)]
 use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -190,22 +194,23 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: u64) -> std:
     Ok(count != 0)
 }
 
-fn write_frame(writer: &mut UnixStream, frame: &impl Serialize) -> std::io::Result<()> {
+fn write_frame(writer: &mut impl Write, frame: &impl Serialize) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(frame)?;
     line.push(b'\n');
-    writer.write_all(&line)
+    writer.write_all(&line)?;
+    writer.flush()
 }
 
 struct Client {
     messages: SyncSender<ServerFrame>,
-    socket: UnixStream,
+    disconnect: Disconnect,
 }
 
 impl Client {
     fn send(&self, message: ServerFrame) -> bool {
         if self.messages.try_send(message).is_err() {
             // Never block the input loop on a slow client or silently skip events.
-            let _ = self.socket.shutdown(Shutdown::Both);
+            (self.disconnect)();
             return false;
         }
         true
@@ -292,6 +297,7 @@ impl Control {
 ///
 /// # Safety
 /// The caller must own the descriptor and must not close or reuse it.
+#[cfg(unix)]
 pub unsafe fn inherited_socket(fd: RawFd) -> Result<UnixStream> {
     ensure!(fd >= 3, "control fd must be at least 3");
     // Unnamed sockets have a padded sockaddr on Darwin and just a family
@@ -329,6 +335,7 @@ pub unsafe fn inherited_socket(fd: RawFd) -> Result<UnixStream> {
     Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn close_on_exec(fd: RawFd) -> Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     ensure!(
@@ -370,18 +377,64 @@ pub fn install_engine_shutdown(engine: Arc<Mutex<Kanata>>) -> Result<()> {
 
 /// Start a session on a delegated socketpair endpoint.
 /// The receiver signals when the first successful install reply has been queued.
+#[cfg(unix)]
 pub fn serve_inherited(
-    mut socket: UnixStream,
+    socket: UnixStream,
+    kanata: Arc<Mutex<Kanata>>,
+    wakeup: SyncSender<KeyEvent>,
+) -> Result<Receiver<()>> {
+    let reader = socket.try_clone()?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let disconnect_socket = socket.try_clone()?;
+    let disconnect = Arc::new(move || {
+        let _ = disconnect_socket.shutdown(Shutdown::Both);
+    });
+    serve(reader, socket, disconnect, kanata, wakeup)
+}
+
+#[cfg(windows)]
+pub fn serve_stdio(
+    kanata: Arc<Mutex<Kanata>>,
+    wakeup: SyncSender<KeyEvent>,
+) -> Result<Receiver<()>> {
+    use std::io::IsTerminal;
+
+    let input = std::io::stdin();
+    let output = std::io::stdout();
+    ensure!(
+        !input.is_terminal() && !output.is_terminal(),
+        "control stdio requires inherited pipes"
+    );
+    let (closed, shutdown) = sync_channel(1);
+    let engine = kanata.clone();
+    std::thread::spawn(move || {
+        let _ = shutdown.recv();
+        // Keep the lock until exit so the processing loop cannot reassert keys.
+        let mut engine = engine.lock();
+        engine.clear_control_transients();
+        std::process::exit(0);
+    });
+    let disconnect = Arc::new(move || {
+        let _ = closed.try_send(());
+    });
+    serve(input, output, disconnect, kanata, wakeup)
+}
+
+type Disconnect = Arc<dyn Fn() + Send + Sync>;
+
+fn serve(
+    reader: impl Read + Send + 'static,
+    mut writer: impl Write + Send + 'static,
+    disconnect: Disconnect,
     kanata: Arc<Mutex<Kanata>>,
     wakeup: SyncSender<KeyEvent>,
 ) -> Result<Receiver<()>> {
     let (messages, outgoing) = sync_channel(MAX_PENDING_MESSAGES);
     let (installed, first_install) = sync_channel(1);
-    let mut reader = BufReader::new(socket.try_clone()?);
-    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut reader = BufReader::new(reader);
     let client = Client {
         messages,
-        socket: socket.try_clone()?,
+        disconnect: disconnect.clone(),
     };
 
     {
@@ -396,13 +449,14 @@ pub fn serve_inherited(
         );
         control.client = Some(client);
     }
+    let writer_disconnect = disconnect.clone();
     std::thread::spawn(move || {
         for message in outgoing {
-            if write_frame(&mut socket, &message).is_err() {
+            if write_frame(&mut writer, &message).is_err() {
                 break;
             }
         }
-        let _ = socket.shutdown(Shutdown::Both);
+        writer_disconnect();
     });
     std::thread::spawn(move || {
         let wake = || {
@@ -453,12 +507,22 @@ pub fn serve_inherited(
             control.client = None;
         }
         wake();
-        let _ = reader.get_ref().shutdown(Shutdown::Both);
+        disconnect();
     });
     Ok(first_install)
 }
 
 fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
+    #[cfg(windows)]
+    if matches!(
+        request,
+        Request::CaptureStart { .. } | Request::CaptureStop { .. }
+    ) {
+        return ServerFrame::Error {
+            id: Some(request.id()),
+            error: "keyboard recording is unavailable on Windows".into(),
+        };
+    }
     let (id, result) = match request {
         Request::Install {
             id,

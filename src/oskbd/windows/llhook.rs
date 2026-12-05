@@ -233,16 +233,29 @@ unsafe extern "system" fn hook_proc(code: c_int, wparam: WPARAM, lparam: LPARAM)
 
 #[cfg(all(not(feature = "simulated_output"), not(feature = "passthru_ahk")))]
 /// Handle for writing keys to the OS.
-pub struct KbdOut {}
+pub struct KbdOut {
+    #[cfg(feature = "vimputer_control")]
+    held_keys: std::collections::BTreeSet<(u16, bool)>,
+    #[cfg(feature = "vimputer_control")]
+    held_buttons: std::collections::HashSet<Btn>,
+}
 
 #[cfg(all(not(feature = "simulated_output"), not(feature = "passthru_ahk")))]
 impl KbdOut {
     pub fn new() -> Result<Self, io::Error> {
-        Ok(Self {})
+        Ok(Self {
+            #[cfg(feature = "vimputer_control")]
+            held_keys: Default::default(),
+            #[cfg(feature = "vimputer_control")]
+            held_buttons: Default::default(),
+        })
     }
 
     pub fn write(&mut self, event: InputEvent) -> Result<(), io::Error> {
-        super::send_key_sendinput(event.code as u16, event.up);
+        let code = event.code as u16;
+        super::send_key_sendinput(code, event.up);
+        #[cfg(feature = "vimputer_control")]
+        self.remember_key(code, false, event.up);
         Ok(())
     }
 
@@ -252,11 +265,18 @@ impl KbdOut {
     }
 
     pub fn write_code(&mut self, code: u32, value: KeyValue) -> Result<(), io::Error> {
-        super::write_code(code as u16, value)
+        let code = code as u16;
+        super::write_code(code, value)?;
+        #[cfg(feature = "vimputer_control")]
+        self.remember_key(code, false, value == KeyValue::Release);
+        Ok(())
     }
 
     pub fn write_code_raw(&mut self, code: u16, value: KeyValue) -> Result<(), io::Error> {
-        super::write_code_raw(code, value)
+        super::write_code_raw(code, value)?;
+        #[cfg(feature = "vimputer_control")]
+        self.remember_key(code, true, value == KeyValue::Release);
+        Ok(())
     }
 
     pub fn press_key(&mut self, key: OsCode) -> Result<(), io::Error> {
@@ -275,6 +295,8 @@ impl KbdOut {
     }
 
     pub fn click_btn(&mut self, btn: Btn) -> Result<(), io::Error> {
+        #[cfg(feature = "vimputer_control")]
+        self.held_buttons.insert(btn);
         log::debug!("click btn: {:?}", btn);
         match btn {
             Btn::Left => send_btn(MOUSEEVENTF_LEFTDOWN),
@@ -287,6 +309,8 @@ impl KbdOut {
     }
 
     pub fn release_btn(&mut self, btn: Btn) -> Result<(), io::Error> {
+        #[cfg(feature = "vimputer_control")]
+        self.held_buttons.remove(&btn);
         log::debug!("release btn: {:?}", btn);
         match btn {
             Btn::Left => send_btn(MOUSEEVENTF_LEFTUP),
@@ -296,6 +320,34 @@ impl KbdOut {
             Btn::Forward => send_xbtn(MOUSEEVENTF_XUP, XBUTTON2),
         };
         Ok(())
+    }
+
+    #[cfg(feature = "vimputer_control")]
+    fn remember_key(&mut self, code: u16, raw: bool, released: bool) {
+        if released {
+            self.held_keys.remove(&(code, raw));
+        } else {
+            self.held_keys.insert((code, raw));
+        }
+    }
+
+    #[cfg(feature = "vimputer_control")]
+    pub(crate) fn release_control_output(&mut self, reason: &str) {
+        for (code, raw) in std::mem::take(&mut self.held_keys) {
+            let result = if raw {
+                self.write_code_raw(code, KeyValue::Release)
+            } else {
+                self.write_code(u32::from(code), KeyValue::Release)
+            };
+            if let Err(error) = result {
+                log::warn!("could not release key during {reason}: {error}");
+            }
+        }
+        for button in std::mem::take(&mut self.held_buttons) {
+            if let Err(error) = self.release_btn(button) {
+                log::warn!("could not release mouse button during {reason}: {error}");
+            }
+        }
     }
 
     pub fn scroll(&mut self, direction: MWheelDirection, distance: u16) -> Result<(), io::Error> {

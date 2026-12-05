@@ -2,7 +2,7 @@
 
 #[cfg(all(target_os = "windows", feature = "gui"))]
 use crate::gui::win::*;
-#[cfg(all(unix, feature = "vimputer_control"))]
+#[cfg(all(any(unix, windows), feature = "vimputer_control"))]
 use anyhow::Context;
 use anyhow::{Result, bail};
 use kanata_parser::sequences::*;
@@ -77,7 +77,10 @@ use std::time;
 use crate::SocketAddrWrapper;
 use crate::ValidatedArgs;
 use crate::oskbd::{KeyEvent, *};
-#[cfg(any(feature = "tcp_server", all(unix, feature = "vimputer_control")))]
+#[cfg(any(
+    feature = "tcp_server",
+    all(any(unix, windows), feature = "vimputer_control")
+))]
 use crate::tcp_server::simple_sexpr_to_json_array;
 use kanata_parser::cfg;
 use kanata_parser::cfg::list_actions::*;
@@ -149,7 +152,7 @@ pub(crate) static PRESSED_KEYS: Lazy<Mutex<HashMap<OsCode, web_time::Instant>>> 
 pub static EMERGENCY_EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 pub struct Kanata {
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub(crate) control: Option<crate::control::Control>,
 
     /// Handle to some OS keyboard output mechanism.
@@ -503,7 +506,7 @@ impl Kanata {
         }
 
         Ok(Self {
-            #[cfg(all(unix, feature = "vimputer_control"))]
+            #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
             control: None,
             kbd_out,
             cfg_paths: args.paths.clone(),
@@ -635,7 +638,7 @@ impl Kanata {
     }
 
     /// Load the initial staged build for an inherited control connection.
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub fn new_controlled(args: &ValidatedArgs, stage: crate::control::Stage) -> Result<Self> {
         let [path] = args.paths.as_slice() else {
             bail!("controlled runtime requires exactly one initial config");
@@ -647,7 +650,7 @@ impl Kanata {
         Ok(engine)
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub(crate) fn install_control_build(
         &mut self,
         path: &std::path::Path,
@@ -722,7 +725,7 @@ impl Kanata {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     fn desktop_inputs(keys: &HashMap<String, usize>, facts: &[String]) -> Result<Vec<(u8, u16)>> {
         facts
             .iter()
@@ -739,7 +742,7 @@ impl Kanata {
             .collect()
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub(crate) fn set_desktop_facts(&mut self, generation: u64, facts: &[String]) -> Result<()> {
         let control = self.control.as_ref().expect("control runtime");
         anyhow::ensure!(
@@ -751,7 +754,7 @@ impl Kanata {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub(crate) fn finish_hud_edit(&mut self, generation: u64, ticket: u64) -> Result<()> {
         let control = self.control.as_mut().expect("control runtime");
         let active = &self.layer_info[self.layout.b().current_layer()].name;
@@ -776,15 +779,25 @@ impl Kanata {
         Ok(())
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
-    fn clear_control_transients(&mut self) {
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
+    pub(crate) fn clear_control_transients(&mut self) {
         #[cfg(all(
-            any(target_os = "macos", target_os = "linux", target_os = "android"),
+            any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                all(windows, not(feature = "interception_driver"))
+            ),
             not(any(feature = "simulated_output", feature = "passthru_ahk"))
         ))]
         self.kbd_out.release_control_output("install");
         #[cfg(not(all(
-            any(target_os = "macos", target_os = "linux", target_os = "android"),
+            any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                all(windows, not(feature = "interception_driver"))
+            ),
             not(any(feature = "simulated_output", feature = "passthru_ahk"))
         )))]
         for &key in &self.prev_keys {
@@ -822,7 +835,7 @@ impl Kanata {
         self.time_remainder = 0;
     }
 
-    #[cfg(all(unix, feature = "vimputer_control"))]
+    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
     pub(crate) fn control_status(&self) -> crate::control::Status {
         self.control.as_ref().expect("control runtime").status(
             self.layer_info[self.layout.b().current_layer()]
@@ -873,7 +886,7 @@ impl Kanata {
         }
 
         Ok(Self {
-            #[cfg(all(unix, feature = "vimputer_control"))]
+            #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
             control: None,
             kbd_out,
             cfg_paths: vec!["config string".into()],
@@ -1024,7 +1037,7 @@ impl Kanata {
     }
 
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
-        #[cfg(all(unix, feature = "vimputer_control"))]
+        #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
         anyhow::ensure!(
             self.control.is_none(),
             "controlled builds reload through install only"
@@ -2219,12 +2232,12 @@ impl Kanata {
                     }
                     CustomAction::PushMessage(_message) => {
                         log::debug!("Action push-msg");
-                        #[cfg(all(unix, feature = "vimputer_control"))]
+                        #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                         let control = self.control.as_mut();
-                        #[cfg(not(all(unix, feature = "vimputer_control")))]
+                        #[cfg(not(all(any(unix, windows), feature = "vimputer_control")))]
                         let control = None::<()>;
                         match control {
-                            #[cfg(all(unix, feature = "vimputer_control"))]
+                            #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                             Some(control) => control.push_message(simple_sexpr_to_json_array(_message)),
                             _ => {
                         #[cfg(feature = "tcp_server")]
@@ -2714,7 +2727,7 @@ impl Kanata {
             self.prev_layer = cur_layer;
             self.print_layer(cur_layer);
 
-            #[cfg(all(unix, feature = "vimputer_control"))]
+            #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
             if let Some(control) = &mut self.control {
                 control.emit(crate::control::ServerFrame::LayerChange {
                     generation: control.generation,
@@ -2881,11 +2894,11 @@ impl Kanata {
 
             let mut events = Vec::new();
             let err = loop {
-                #[cfg(all(unix, feature = "vimputer_control"))]
+                #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                 let capture_timeout;
                 let can_block = {
                     let mut k = kanata.lock();
-                    #[cfg(all(unix, feature = "vimputer_control"))]
+                    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                     {
                         capture_timeout = k
                             .control
@@ -2903,7 +2916,7 @@ impl Kanata {
                     kanata.lock().win_synchronize_keystates();
 
                     log::trace!("blocking on channel");
-                    #[cfg(all(unix, feature = "vimputer_control"))]
+                    #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                     let next = match capture_timeout {
                         Some(timeout) => match rx.recv_timeout(timeout) {
                             Ok(event) => Ok(event),
@@ -2914,7 +2927,7 @@ impl Kanata {
                         },
                         None => rx.recv(),
                     };
-                    #[cfg(not(all(unix, feature = "vimputer_control")))]
+                    #[cfg(not(all(any(unix, windows), feature = "vimputer_control")))]
                     let next = rx.recv();
                     match next {
                         Ok(kev) => {
@@ -2953,7 +2966,7 @@ impl Kanata {
 
                             let mut event_error = None;
                             for ev in &events {
-                                #[cfg(all(unix, feature = "vimputer_control"))]
+                                #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                                 if !ev.capture_checked
                                     && let Some(control) = &mut k.control
                                     && control.capture_key(ev)
@@ -3029,7 +3042,7 @@ impl Kanata {
 
                             let mut event_error = None;
                             for ev in &events {
-                                #[cfg(all(unix, feature = "vimputer_control"))]
+                                #[cfg(all(any(unix, windows), feature = "vimputer_control"))]
                                 if !ev.capture_checked
                                     && let Some(control) = &mut k.control
                                     && control.capture_key(ev)
