@@ -543,7 +543,7 @@ fn dispatch(
             build_id,
             generation,
             hold,
-            app_facts,
+            desktop_facts,
             ..
         } => {
             ensure!(!build_id.is_empty(), "build_id must not be empty");
@@ -559,7 +559,7 @@ fn dispatch(
                     build_id,
                     generation,
                     hold,
-                    app_facts,
+                    desktop_facts,
                 },
                 client,
                 stopping,

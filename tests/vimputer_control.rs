@@ -145,7 +145,7 @@ fn assert_gone(pid: i32) {
 }
 
 #[test]
-fn app_facts_change_predicates_without_ending_the_hud_edit() {
+fn desktop_facts_change_predicates_without_ending_the_hud_edit() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let stage = temp.path().join("stage");
     std::fs::create_dir(&stage).unwrap();
@@ -153,9 +153,13 @@ fn app_facts_change_predicates_without_ending_the_hud_edit() {
         stage.join("app.kbd"),
         r"
 (defsrc a b)
-(defvirtualkeys app.browser nop0 state.marker nop0 vimputer-hud-exit (layer-switch base))
+(defvirtualkeys app.browser nop0 touch.one nop0 state.marker nop0 vimputer-hud-exit (layer-switch base))
 (deflayer base (multi (layer-switch edit.layer) (push-msg edited vimputer-hud-edit)) b)
-(deflayer edit.layer XX (switch ((input virtual app.browser)) (push-msg browser) break () (push-msg other) break))
+(deflayer edit.layer XX (switch
+  ((and (input virtual app.browser) (input virtual touch.one))) (push-msg browser-and-touch) break
+  ((input virtual touch.one)) (push-msg touch) break
+  ((input virtual app.browser)) (push-msg browser) break
+  () (push-msg other) break))
 ",
     )
     .unwrap();
@@ -165,7 +169,7 @@ fn app_facts_change_predicates_without_ending_the_hud_edit() {
     send(
         &mut writer,
         json!({"id":1,"verb":"resume","path":"app.kbd","build_id":"app",
-        "generation":7,"hold":[],"app_facts":["app.browser"]}),
+        "generation":7,"hold":[],"desktop_facts":["app.browser"]}),
     );
     let started = response(&mut reader, 1);
     let pid = started["status"]["pid"].as_i64().unwrap();
@@ -177,7 +181,7 @@ fn app_facts_change_predicates_without_ending_the_hud_edit() {
     assert_eq!(receive(&mut reader)["active_layer"], "edit.layer");
     assert_eq!(receive(&mut reader)["message"], json!(["browser"]));
 
-    for (id, generation, app_facts, kind, matched) in [
+    for (id, generation, desktop_facts, kind, matched) in [
         (2, 7, json!([]), "ok", "other"),
         (3, 6, json!(["app.browser"]), "error", "other"),
         (
@@ -194,11 +198,20 @@ fn app_facts_change_predicates_without_ending_the_hud_edit() {
             "error",
             "other",
         ),
-        (6, 7, json!(["app.browser"]), "ok", "browser"),
+        (6, 7, json!(["touch.one"]), "ok", "touch"),
+        (
+            7,
+            7,
+            json!(["app.browser", "touch.one"]),
+            "ok",
+            "browser-and-touch",
+        ),
+        (8, 7, json!(["app.browser"]), "ok", "browser"),
+        (9, 7, json!(["touch.unknown"]), "error", "browser"),
     ] {
         send(
             &mut writer,
-            json!({"id":id,"verb":"set_app_facts","generation":generation,"app_facts":app_facts}),
+            json!({"id":id,"verb":"set_desktop_facts","generation":generation,"desktop_facts":desktop_facts}),
         );
         let reply = response(&mut reader, id);
         assert_eq!(reply["type"], kind);
@@ -211,9 +224,9 @@ fn app_facts_change_predicates_without_ending_the_hud_edit() {
 
     send(
         &mut writer,
-        json!({"id":7,"verb":"finish_hud_edit","generation":7,"ticket":ticket}),
+        json!({"id":10,"verb":"finish_hud_edit","generation":7,"ticket":ticket}),
     );
-    assert_eq!(response(&mut reader, 7)["status"]["active_layer"], "base");
+    assert_eq!(response(&mut reader, 10)["status"]["active_layer"], "base");
 }
 
 #[test]

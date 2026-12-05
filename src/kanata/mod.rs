@@ -654,7 +654,7 @@ impl Kanata {
         build_id: String,
         generation: u64,
         hold: &[String],
-        app_facts: &[String],
+        desktop_facts: &[String],
     ) -> Result<()> {
         anyhow::ensure!(!build_id.is_empty(), "build_id must not be empty");
         // Parsing updates the process-wide key naming table. Keep the live
@@ -677,10 +677,10 @@ impl Kanata {
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::set_repeat_rate(cfg.options.linux_opts.linux_x11_repeat_delay_rate)?;
-            let app_inputs = Self::app_inputs(&cfg.fake_keys, app_facts)?;
-            Ok((cfg, held_keys, app_inputs))
+            let desktop_inputs = Self::desktop_inputs(&cfg.fake_keys, desktop_facts)?;
+            Ok((cfg, held_keys, desktop_inputs))
         })();
-        let (cfg, held_keys, app_inputs) = match candidate {
+        let (cfg, held_keys, desktop_inputs) = match candidate {
             Ok(candidate) => candidate,
             Err(error) => {
                 kanata_parser::keys::replace_custom_str_oscode_mapping(&old_mapping);
@@ -692,7 +692,7 @@ impl Kanata {
             .clone();
         self.clear_control_transients();
         self.replace_config(cfg);
-        self.layout.bm().set_external_inputs(app_inputs);
+        self.layout.bm().set_external_inputs(desktop_inputs);
         self.control
             .as_mut()
             .expect("control runtime")
@@ -723,27 +723,30 @@ impl Kanata {
     }
 
     #[cfg(all(unix, feature = "vimputer_control"))]
-    fn app_inputs(keys: &HashMap<String, usize>, facts: &[String]) -> Result<Vec<(u8, u16)>> {
+    fn desktop_inputs(keys: &HashMap<String, usize>, facts: &[String]) -> Result<Vec<(u8, u16)>> {
         facts
             .iter()
             .map(|name| {
-                anyhow::ensure!(name.starts_with("app."), "not an app selector: {name:?}");
+                anyhow::ensure!(
+                    name.starts_with("app.") || name.starts_with("touch."),
+                    "not a desktop selector: {name:?}"
+                );
                 let column = keys
                     .get(name)
-                    .with_context(|| format!("unknown app selector {name:?}"))?;
+                    .with_context(|| format!("unknown desktop selector {name:?}"))?;
                 Ok((FAKE_KEY_ROW, *column as u16))
             })
             .collect()
     }
 
     #[cfg(all(unix, feature = "vimputer_control"))]
-    pub(crate) fn set_app_facts(&mut self, generation: u64, facts: &[String]) -> Result<()> {
+    pub(crate) fn set_desktop_facts(&mut self, generation: u64, facts: &[String]) -> Result<()> {
         let control = self.control.as_ref().expect("control runtime");
         anyhow::ensure!(
             control.generation == Some(generation),
-            "app facts target a different generation"
+            "desktop facts target a different generation"
         );
-        let inputs = Self::app_inputs(&self.virtual_keys, facts)?;
+        let inputs = Self::desktop_inputs(&self.virtual_keys, facts)?;
         self.layout.bm().set_external_inputs(inputs);
         Ok(())
     }

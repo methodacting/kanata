@@ -17,11 +17,11 @@ Each frame is one UTF-8 JSON object followed by LF. Requests, including LF, must
 ### Resume
 
 ```json
-{"id":1,"verb":"resume","path":"build-7/main.kbd","build_id":"build-7","generation":7,"hold":[],"app_facts":["app.safari"]}
+{"id":1,"verb":"resume","path":"build-7/main.kbd","build_id":"build-7","generation":7,"hold":[],"desktop_facts":["app.safari"]}
 {"type":"ok","id":1,"status":{"state":"running","pid":1234,"build_id":"build-7","generation":7,"active_layer":"base"}}
 ```
 
-When parked, the service starts a child with the requested initial config over its own inherited socketpair. It sends the child `install` with the supplied path, build ID, generation, hold list and app facts, then relays the reply. The new child waits for that install before starting input. If already running, the service sends `install` to the existing child. The successful reply confirms the install. Device discovery and seizure follow the stock input backend.
+When parked, the service starts a child with the requested initial config over its own inherited socketpair. It sends the child `install` with the supplied path, build ID, generation, hold list and desktop facts, then relays the reply. The new child waits for that install before starting input. If already running, the service sends `install` to the existing child. The successful reply confirms the install. Device discovery and seizure follow the stock input backend.
 
 Before spawning a child, the macOS launchd service checks the signed Kanata
 executable's privacy grants. An error with `error: "input_monitoring_required"`
@@ -57,12 +57,12 @@ The service emits one `engine_exited` when it observes an unexpected exit. `gene
 
 ## Engine requests
 
-A direct connection accepts `install`, `status`, `capture_start`, `capture_stop`, `finish_hud_edit` and `set_app_facts`. The service relays them to its running child. When parked, it answers `status` itself and rejects the other verbs. Use `resume` with the desired build to start again.
+A direct connection accepts `install`, `status`, `capture_start`, `capture_stop`, `finish_hud_edit` and `set_desktop_facts`. The service relays them to its running child. When parked, it answers `status` itself and rejects the other verbs. Use `resume` with the desired build to start again.
 
 ### Install
 
 ```json
-{"id":3,"verb":"install","path":"build-8/main.kbd","build_id":"build-8","generation":8,"hold":["vim-mode-visual"],"app_facts":["app.safari"]}
+{"id":3,"verb":"install","path":"build-8/main.kbd","build_id":"build-8","generation":8,"hold":["vim-mode-visual"],"desktop_facts":["app.safari"]}
 {"type":"ok","id":3,"status":{"state":"running","pid":1234,"build_id":"build-8","generation":8,"active_layer":"base"}}
 ```
 
@@ -72,13 +72,13 @@ A direct connection accepts `install`, `status`, `capture_start`, `capture_stop`
 
 Install takes the engine lock through parsing, validation, releasing prior outputs, replacing the layout, clearing transient state, pressing the requested virtual keys, and queuing the reply. A parse failure or unknown `hold` name leaves the running build and generation in place. Input waiting for the engine lock sees the new layout with those presses already applied. This also applies when reinstalling the same path with a different hold list.
 
-### App facts
+### Desktop facts
 
 ```json
-{"id":9,"verb":"set_app_facts","generation":8,"app_facts":["app.safari"]}
+{"id":9,"verb":"set_desktop_facts","generation":8,"desktop_facts":["app.safari"]}
 ```
 
-`app_facts` contains the full set of matching app selectors. Each name must be defined in `defvirtualkeys` and begin with `app.`. Install and resume accept the same field and default it to `[]`. A live update requires the current generation and replaces the selectors atomically under the engine lock. An empty array clears them. Switch predicates see them as active `(input virtual ...)` conditions. The update generates no key events and preserves the active layer, held keys, timers, capture and HUD edit sessions.
+`desktop_facts` contains the full set of matching desktop selectors. Each name must be defined in `defvirtualkeys` and begin with `app.` or `touch.`. Install and resume accept the same field and default it to `[]`. A live update requires the current generation and replaces the selectors atomically under the engine lock. An empty array clears them. Switch predicates see them as active `(input virtual ...)` conditions. The update generates no key events and preserves the active layer, held keys, timers, capture and HUD edit sessions.
 
 ### Status
 

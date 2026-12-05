@@ -42,7 +42,7 @@ enum Request {
         generation: u64,
         hold: Vec<String>,
         #[serde(default)]
-        app_facts: Vec<String>,
+        desktop_facts: Vec<String>,
     },
     Park {
         id: u64,
@@ -54,7 +54,7 @@ enum Request {
         generation: u64,
         hold: Vec<String>,
         #[serde(default)]
-        app_facts: Vec<String>,
+        desktop_facts: Vec<String>,
     },
     Status {
         id: u64,
@@ -73,10 +73,10 @@ enum Request {
         generation: u64,
         ticket: u64,
     },
-    SetAppFacts {
+    SetDesktopFacts {
         id: u64,
         generation: u64,
-        app_facts: Vec<String>,
+        desktop_facts: Vec<String>,
     },
 }
 
@@ -89,7 +89,7 @@ impl Request {
             | Self::CaptureStart { id, .. }
             | Self::CaptureStop { id, .. }
             | Self::FinishHudEdit { id, .. }
-            | Self::SetAppFacts { id, .. }
+            | Self::SetDesktopFacts { id, .. }
             | Self::Resume { id, .. } => id,
         }
     }
@@ -103,7 +103,7 @@ impl Request {
             | Self::CaptureStart { id, .. }
             | Self::CaptureStop { id, .. }
             | Self::FinishHudEdit { id, .. }
-            | Self::SetAppFacts { id, .. }
+            | Self::SetDesktopFacts { id, .. }
             | Self::Resume { id, .. } => id,
         };
         std::mem::replace(id, new_id)
@@ -466,10 +466,10 @@ fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
             build_id,
             generation,
             hold,
-            app_facts,
+            desktop_facts,
         } => (
             id,
-            engine.install_control_build(&path, build_id, generation, &hold, &app_facts),
+            engine.install_control_build(&path, build_id, generation, &hold, &desktop_facts),
         ),
         Request::Park { .. } | Request::Resume { .. } => {
             return ServerFrame::Error {
@@ -503,11 +503,11 @@ fn dispatch(engine: &mut Kanata, request: Request) -> ServerFrame {
             generation,
             ticket,
         } => (id, engine.finish_hud_edit(generation, ticket)),
-        Request::SetAppFacts {
+        Request::SetDesktopFacts {
             id,
             generation,
-            app_facts,
-        } => (id, engine.set_app_facts(generation, &app_facts)),
+            desktop_facts,
+        } => (id, engine.set_desktop_facts(generation, &desktop_facts)),
     };
     if let Err(error) = result {
         return ServerFrame::Error {
